@@ -2,12 +2,13 @@ NOTICE — Component provenance and license breakdown
 组件来源与许可归属说明
 ====================================================
 
-This repository (`openla132-gowin-linux`) is a Gowin ACG720 (GW5AT-138B)
-adaptation of OpenLA132.  It combines code from several origins.  The list
+This repository (`openla132-gowin-linux-4core`) is the 4-core Gowin ACG720
+(GW5AT-138B) adaptation of OpenLA132, derived from the single-core baseline
+`openla132-gowin-linux`.  It combines code from several origins.  The list
 below records which files come from upstream and which are new/modified.
 
-本仓库（`openla132-gowin-linux`）是 OpenLA132 在高云 ACG720（GW5AT-138B）
-上的移植适配。仓库包含不同来源的代码，下面明确列出各部分的来源和许可。
+本仓库（`openla132-gowin-linux-4core`）是在单核基线 `openla132-gowin-linux`
+基础上扩展的 4 核 OpenLA132 高云 ACG720（GW5AT-138B）移植适配。仓库包含不同来源的代码，下面明确列出各部分的来源和许可。
 
 
 1. OpenLA132 core — from loongson/OpenLACores

@@ -1,4 +1,4 @@
-# ACG720 GW5AT-138k LA32 Linux SoC — OpenLA132 + DDR3 + UART + HDMI Terminal
+# ACG720 GW5AT-138k 4-Core LA32 Linux SoC — 4x OpenLA132 + DDR3 + UART + HDMI Terminal
 
 
 
