@@ -41,6 +41,15 @@ module la132_core #(
 
     // interrupt inputs
     input  wire [                                  7: 0]  ext_int,
+    input  wire                                           ipi_pending,
+    output wire                                           ipi_clear,
+
+    // hardware snoop invalidation (shared L2 coherence)
+    input  wire                                           snoop_req,
+    input  wire [                                 31: 0]  snoop_addr,
+    output wire                                           snoop_ack,
+    input  wire                                           snoop_ll_clr,
+    output wire                                           ll_reserved,
 
     // core cpu number
     input  wire [                                  9: 0]  cpunum,
@@ -417,6 +426,9 @@ wire [`OPEN132_CACHE_IFU_RESP_BUS_WIDTH-1: 0] cache_ifu_resp_bus;
 
 // fetch2ifc signals
 wire [`OPEN132_IFU_CACHE_REQ_BUS_WIDTH-1: 0] ifu_cache_req_bus;
+wire                                         snoop_ack_d;
+wire                                         snoop_ack_i;
+assign snoop_ack = snoop_ack_d && snoop_ack_i;
 
 // ifc2mem signals
 wire [`OPEN132_CACHE_LSU_RESP_BUS_WIDTH-1: 0] cache_lsu_resp_bus;
@@ -654,7 +666,9 @@ assign {ctrl_nowrap  ,  // 5:5
 //                        Clock Gating
 //------------------------------------------------------------//
 // sleeping clock-cg
-assign clk_slp_en  =  ~(sleeping&ctrl_sleep_cg) | mem_wakeup | debug_int;
+// Keep the sleeping core clock alive through the snoop handshake until the
+// snoop FSM drops its acknowledge and returns to SN_IDLE.
+assign clk_slp_en  =  ~(sleeping&ctrl_sleep_cg) | mem_wakeup | debug_int | snoop_req | snoop_ack;
 // GPR clock-cg
 assign clk_gpr_en  =  !ctrl_null_cg || rtu_clk_gpr_enable;  // if sleeping, rtu_clk_gpr_enable must be 1'b0;
 // cr clock-cg
@@ -872,6 +886,10 @@ lsu_stage #(
 
     .core_lsu_nmi              (core_lsu_nmi             ),  // I,1
     .ext_int                   (ext_int                  ),  // I,8
+    .ipi_pending               (ipi_pending              ),
+    .ipi_clear                 (ipi_clear                ),
+    .snoop_ll_clr              (snoop_ll_clr             ),
+    .ll_reserved               (ll_reserved              ),
 
     .ex_cancel                 (ex_cancel                ),  // I,1
     .rtu_lsu_cancel_pc         (rtu_lsu_cancel_pc        ),  // I,32
@@ -1003,6 +1021,10 @@ biu_axi_if #(
     .ctrl_nowrap             (ctrl_nowrap            ),  // I,1
 
     .ex_cancel               (ex_cancel              ),  // I,1
+    .snoop_req               (snoop_req              ),
+    .snoop_addr              (snoop_addr             ),
+    .snoop_ack_d             (snoop_ack_d            ),
+    .snoop_ack_i             (snoop_ack_i            ),
     .ifu_cache_req_bus       (ifu_cache_req_bus      ),  // I,`OPEN132_IFU_CACHE_REQ_BUS_WIDTH
     .lsu_cache_req_bus       (lsu_cache_req_bus      ),  // I,`OPEN132_LSU_CACHE_REQ_BUS_WIDTH
     .csr_cache_ctrl_bus      (csr_cache_ctrl_bus     ),  // I,`OPEN132_CSR_CACHE_CTRL_BUS_WIDTH

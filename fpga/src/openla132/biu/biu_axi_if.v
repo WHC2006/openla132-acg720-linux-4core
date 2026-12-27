@@ -40,6 +40,11 @@ module biu_axi_if #(
     input  wire                                              ctrl_nowrap,  // axi no wrap
 
     input  wire                                              ex_cancel,
+    // hardware snoop invalidation (shared L2 coherence)
+    input  wire                                              snoop_req,
+    input  wire [                                    31: 0]  snoop_addr,
+    output wire                                              snoop_ack_d,
+    output wire                                              snoop_ack_i,
     input  wire [      `OPEN132_IFU_CACHE_REQ_BUS_WIDTH-1: 0]  ifu_cache_req_bus,
     input  wire [      `OPEN132_LSU_CACHE_REQ_BUS_WIDTH-1: 0]  lsu_cache_req_bus,
     input  wire [     `OPEN132_CSR_CACHE_CTRL_BUS_WIDTH-1: 0]  csr_cache_ctrl_bus,
@@ -1155,6 +1160,11 @@ biu_axi_sysbus #(
     .data_reset              (data_reset_sysbus             ),
     .ctrl_nowrap             (ctrl_nowrap_sysbus            ),
     .ex_cancel               (ex_cancel_sysbus              ),
+    // hardware snoop
+    .snoop_req               (snoop_req                    ),
+    .snoop_addr              (snoop_addr                   ),
+    .snoop_ack_d             (snoop_ack_d                  ),
+    .snoop_ack_i             (snoop_ack_i                  ),
     // <->ifc
     .fetch_dbgm              (fetch_dbgm_sysbus             ),
     .fetch_vaddr             (fetch_vaddr_sysbus            ),

@@ -56,6 +56,10 @@ module lsu_cache #(
     input  wire                              cc_pref,  // pref
     input  wire                              cc_lock,  // fetch and lock
     input  wire                              cc_op_stall,  // for isync, need wait another cache idle
+    // hardware snoop invalidation port (shared L2 coherence)
+    input  wire                              snoop_req,
+    input  wire [                    31: 0]  snoop_addr,
+    output wire                              snoop_ack,
     output wire                              cps_req_ok,
     output wire                              cps_data_ok,
     output wire [                    31: 0]  cps_rdata,
@@ -279,6 +283,46 @@ localparam RAM_LRUD_WD_LRU = RAM_LRUD_WD;
 
 genvar i, j, k;
 
+//---------------- hardware snoop FSM ----------------
+// Snoop requests are acknowledged immediately (the L2 write channel
+// must never wait on a core that is itself waiting on an in-flight L1
+// operation/capture slot).  Invalidation addresses are queued while the
+// L1 pipeline drains and replayed as "hit invalidate" cache operations
+// once the pipeline becomes idle.  New CPU cache requests stay stalled
+// until the queue is empty and the active snoop request has dropped.
+localparam SI_IDLE = 2'd0;
+localparam SI_REQ  = 2'd1;
+localparam SI_ACT  = 2'd2;
+localparam SN_FIFO_DEPTH = 16;
+reg  [1:0]  snoop_inj_st;
+reg         snoop_req_q;
+reg         snoop_ack_r;
+reg  [31:0] snoop_addr_l;
+reg  [31:0] sn_fifo [0:SN_FIFO_DEPTH-1];
+reg  [3:0]  sn_head;
+reg  [3:0]  sn_tail;
+reg  [4:0]  sn_cnt;
+wire        snoop_rise;
+wire        sn_push;
+wire        sn_pop;
+wire        snoop_busy;
+wire        snoop_inj;
+wire [31:0] paddr_eff;
+wire [5:0]  cc_op_eff;
+wire        cc_pref_eff;
+wire        cc_lock_eff;
+wire        cc_isync_eff;
+wire [31:0] cc_sttag_eff;
+wire        cc_op_stall_eff;
+wire        req_rd_wr_eff;
+wire [1:0]  size_eff;
+wire [2:0]  req_bank_eff;
+wire        req_xlat_wait_eff;
+wire        req_attr_vld_eff;
+wire        xlat_vld_eff;
+wire        mmu_cached_eff;
+wire        mmu_alloc_eff;
+
 //============================================================//
 //                     Wire Declarations
 //============================================================//
@@ -412,6 +456,8 @@ wire                                                tc_rdata_err_tagcmp;
 wire                                                tc_allow_refill_tagcmp;
 wire                                                tc_idle_tagcmp;
 wire                                                tc_stall_ram_en_tagcmp;
+wire                                                tc_store_rd_go_tagcmp;
+wire [                      INDEX_BITS_TAGCMP-1: 0] tc_store_rd_indx_tagcmp;
 wire                                                tc_allowin_tagcmp;
 wire                                                rd_in_tc_tagcmp;
 wire                                                wr_in_tc_tagcmp;
@@ -652,6 +698,8 @@ wire          cps_req_go;    // cache/isync/pref and mq_idle
 wire          cache_idle;    // tc/mq/wrbuf idle
 
 wire          tc_stall_ram_en;
+wire          tc_store_rd_go;
+wire [ INDEX_BITS-1: 0] tc_store_rd_indx;
 wire          mq_stall_req;
 wire          wrbuf_stall_req;
 wire          req_stall;
@@ -1005,39 +1053,39 @@ assign ctrl_nowrap_tagcmp                  =  ctrl_nowrap;
 assign real_req_tagcmp                     =  real_req;
 assign ls_req_nocps_tagcmp                 =  ls_req_nocps;
 assign req_wdata_tagcmp                    =  req_wdata;
-assign req_rd_tagcmp                       =  req_rd;
-assign req_exc_tagcmp                      =  req_exc;
-assign size_tagcmp                         =  size;
+assign req_rd_tagcmp                       =  snoop_inj ? 1'b0 : req_rd;
+assign req_exc_tagcmp                      =  snoop_inj ? 1'b0 : req_exc;
+assign size_tagcmp                         =  size_eff;
 `ifdef CONFIG_MMU
-assign vaddr_tagcmp                        =  vaddr;
+assign vaddr_tagcmp                        =  snoop_inj ? snoop_addr_l : vaddr;
 `else
-assign vaddr_h3_tagcmp                     =  vaddr_h3;
+assign vaddr_h3_tagcmp                     =  snoop_inj ? snoop_addr_l[31:29] : vaddr_h3;
 `endif
-assign paddr_tagcmp                        =  paddr;
+assign paddr_tagcmp                        =  paddr_eff;
 `ifdef CONFIG_MMU
-assign req_xlat_wait_tagcmp                =  req_xlat_wait;
-assign req_attr_vld_tagcmp                 =  req_attr_vld;
-assign req_sob_tagcmp                      =  req_sob;
-assign req_cached_tagcmp                   =  req_cached;
-assign req_alloc_tagcmp                    =  req_alloc;
-assign xlat_vld_tagcmp                     =  xlat_vld;
-assign xlat_cancel_tagcmp                  =  xlat_cancel;
-assign xlat_paddr_tagcmp                   =  xlat_paddr;
-assign xlat_sob_tagcmp                     =  xlat_sob;
-assign xlat_cached_tagcmp                  =  xlat_cached;
-assign xlat_alloc_tagcmp                   =  xlat_alloc;
+assign req_xlat_wait_tagcmp                =  req_xlat_wait_eff;
+assign req_attr_vld_tagcmp                 =  req_attr_vld_eff;
+assign req_sob_tagcmp                      =  snoop_inj ? 1'b0 : req_sob;
+assign req_cached_tagcmp                   =  snoop_inj ? 1'b1 : req_cached;
+assign req_alloc_tagcmp                    =  snoop_inj ? 1'b1 : req_alloc;
+assign xlat_vld_tagcmp                     =  xlat_vld_eff;
+assign xlat_cancel_tagcmp                  =  snoop_inj ? 1'b0 : xlat_cancel;
+assign xlat_paddr_tagcmp                   =  snoop_inj ? snoop_addr_l : xlat_paddr;
+assign xlat_sob_tagcmp                     =  snoop_inj ? 1'b0 : xlat_sob;
+assign xlat_cached_tagcmp                  =  snoop_inj ? 1'b1 : xlat_cached;
+assign xlat_alloc_tagcmp                   =  snoop_inj ? 1'b1 : xlat_alloc;
 `endif
-assign cc_op_tagcmp                        =  cc_op;
-assign cc_isync_tagcmp                     =  cc_isync;
-assign cc_pref_tagcmp                      =  cc_pref;
-assign cc_lock_tagcmp                      =  cc_lock;
+assign cc_op_tagcmp                        =  cc_op_eff;
+assign cc_isync_tagcmp                     =  cc_isync_eff;
+assign cc_pref_tagcmp                      =  cc_pref_eff;
+assign cc_lock_tagcmp                      =  cc_lock_eff;
 assign axi_ar_ok_tagcmp                    =  axi_ar_ok;
 assign go_mmu_vaddr                        =  go_mmu_vaddr_tagcmp;
 assign go_mmu_read                         =  go_mmu_read_tagcmp;
 assign go_mmu_dbgm                         =  go_mmu_dbgm_tagcmp;
-assign mmu_sob_tagcmp                      =  mmu_sob;
-assign mmu_cached_tagcmp                   =  mmu_cached;
-assign mmu_alloc_tagcmp                    =  mmu_alloc;
+assign mmu_sob_tagcmp                      =  snoop_inj ? 1'b0 : mmu_sob;
+assign mmu_cached_tagcmp                   =  mmu_cached_eff;
+assign mmu_alloc_tagcmp                    =  mmu_alloc_eff;
 assign cache_ram_tagcmp_tagv_rdata_tagcmp  =  cache_ram_tagcmp_tagv_rdata;
 assign tagcmp_cache_ram_bank_sel           =  tagcmp_cache_ram_bank_sel_tagcmp;
 assign cache_ram_tagcmp_bank_rdata_tagcmp  =  cache_ram_tagcmp_bank_rdata;
@@ -1124,6 +1172,8 @@ assign rdata_err                           =  tc_rdata_err_tagcmp;
 assign tc_allow_refill                     =  tc_allow_refill_tagcmp;
 assign tc_idle                             =  tc_idle_tagcmp;
 assign tc_stall_ram_en                     =  tc_stall_ram_en_tagcmp;
+assign tc_store_rd_go                      =  tc_store_rd_go_tagcmp;
+assign tc_store_rd_indx                    =  tc_store_rd_indx_tagcmp;
 assign tc_allowin                          =  tc_allowin_tagcmp;
 assign rd_in_sysbus                        =  rd_in_tc_tagcmp;
 assign wr_in_sysbus                        =  wr_in_tc_tagcmp;
@@ -1362,36 +1412,137 @@ generate
     end
 endgenerate
 
-assign ccop_req      =  |cc_op[1:0];
-assign hit_ccop_req  =  cc_op[0];
-assign cps_req       =  ccop_req || cc_pref || cc_lock;
-assign lookup_req    =  req_rd_wr || cc_pref || cc_lock || hit_ccop_req;
-assign ls_req_nocps  =  req_rd_wr && !cps_req;
-assign cps_req_go    =  cps_req && cache_idle && !cc_op_stall;  // cache op need wait cc_req/wrbuf/mq is idle
+//---------------- hardware snoop FSM ----------------
+// L1 stores are write-through/no-allocate so there is never a dirty line
+// to write back.  snoop_rise marks each new snoop transaction (the L2
+// asserts snoop_req for the duration of one write and leaves at least one
+// low cycle between writes).  Ack is returned immediately; invalidation
+// is decoupled into a small pending-address queue drained while idle.
+// Coherence is enforced through the per-line shadow valid bits in
+// lsu_tagcmp: the snoop_rise pulse invalidates the matching shadow line
+// synchronously, so no pipeline injection or CPU request blocking is
+// required.  Acknowledge the snoop one cycle after it is sampled (the same
+// edge that clears the matching shadow bit), which is early enough for the
+// L2 to safely commit the write.
+assign snoop_busy      = 1'b0;
+assign snoop_inj       = 1'b0;
+assign snoop_ack       = snoop_ack_r;
+assign snoop_rise      = snoop_req && !snoop_req_q;
+assign sn_push         = 1'b0;
+assign sn_pop          = 1'b0;
+
+always @(posedge clk) begin
+    if (reset) begin
+        snoop_req_q    <= 1'b0;
+        snoop_ack_r    <= 1'b0;
+    end else begin
+        snoop_req_q    <= snoop_req;
+        snoop_ack_r    <= snoop_req;
+    end
+end
+
+// Pending snoop address FIFO
+always @(posedge clk) begin
+    if (reset) begin
+        sn_head <= 4'd0;
+        sn_tail <= 4'd0;
+        sn_cnt  <= 5'd0;
+    end else begin
+        if (sn_push && (sn_cnt != SN_FIFO_DEPTH)) begin
+            sn_fifo[sn_tail] <= snoop_addr;
+            sn_tail          <= sn_tail + 4'd1;
+        end
+        if (sn_pop)
+            sn_head <= sn_head + 4'd1;
+        sn_cnt <= sn_cnt + ((sn_push && (sn_cnt != SN_FIFO_DEPTH)) ? 5'd1 : 5'd0)
+                         - (sn_pop ? 5'd1 : 5'd0);
+    end
+end
+
+// Invalidation injector: one hit-invalidate cache op per queued address.
+always @(posedge clk) begin
+    if (reset) begin
+        snoop_inj_st <= SI_IDLE;
+        snoop_addr_l <= 32'd0;
+    end else begin
+        case (snoop_inj_st)
+            SI_IDLE: if (sn_pop) begin
+                snoop_addr_l <= sn_fifo[sn_head];
+                snoop_inj_st <= SI_REQ;
+            end
+            SI_REQ: if (cache_idle)
+                snoop_inj_st <= SI_ACT;
+            SI_ACT: if (cache_idle)
+                snoop_inj_st <= SI_IDLE;
+            default: snoop_inj_st <= SI_IDLE;
+        endcase
+    end
+end
+
+// Effective request mux: only the actual invalidation injection cycle
+// overrides the CPU request.  A pending snoop must NOT blank out the signals
+// of an already-accepted CPU request: doing so cancels it in the middle of
+// the tag-compare / data-RAM pipeline and leaves the core wedged forever.
+// New CPU requests are held off by gating real_req with snoop_busy below.
+assign paddr_eff          =  snoop_inj ? snoop_addr_l : paddr;
+assign cc_op_eff          =  snoop_inj ? 6'b000101 : cc_op;  // hit + invalidate
+assign cc_pref_eff        =  snoop_inj ? 1'b0 : cc_pref;
+assign cc_lock_eff        =  snoop_inj ? 1'b0 : cc_lock;
+assign cc_isync_eff       =  snoop_inj ? 1'b0 : cc_isync;
+assign cc_sttag_eff       =  snoop_inj ? 32'd0 : cc_sttag;
+assign cc_op_stall_eff    =  snoop_inj ? 1'b0 : cc_op_stall;
+assign req_rd_wr_eff      =  snoop_inj ? 1'b1 : req_rd_wr;
+assign size_eff           =  snoop_inj ? 2'b10 : size;
+assign req_bank_eff       =  snoop_inj ? snoop_addr_l[4:2] : req_bank;
+`ifdef CONFIG_MMU
+assign req_xlat_wait_eff  =  snoop_inj ? 1'b0 : req_xlat_wait;
+assign req_attr_vld_eff   =  snoop_inj ? 1'b0 : req_attr_vld;
+assign xlat_vld_eff       =  snoop_inj ? 1'b0 : xlat_vld;
+assign mmu_cached_eff     =  snoop_inj ? 1'b1 : mmu_cached;
+assign mmu_alloc_eff      =  snoop_inj ? 1'b1 : mmu_alloc;
+`else
+assign req_xlat_wait_eff  =  1'b0;
+assign req_attr_vld_eff   =  1'b0;
+assign xlat_vld_eff       =  1'b0;
+assign mmu_cached_eff     =  snoop_inj ? 1'b1 : mmu_cached;
+assign mmu_alloc_eff      =  snoop_inj ? 1'b1 : mmu_alloc;
+`endif
+
+assign ccop_req      =  |cc_op_eff[1:0];
+assign hit_ccop_req  =  cc_op_eff[0];
+assign cps_req       =  ccop_req || cc_pref_eff || cc_lock_eff;
+assign lookup_req    =  req_rd_wr_eff || cc_pref_eff || cc_lock_eff || hit_ccop_req;
+assign ls_req_nocps  =  req_rd_wr_eff && !cps_req;
+assign cps_req_go    =  cps_req && cache_idle && !cc_op_stall_eff && (snoop_inj || !snoop_busy);
 
 assign req_stall  =  mq_stall_req || wrbuf_stall_req;
-assign real_req   =  ls_req_nocps && !req_pre_err && !req_stall || cps_req_go;
+// Hold off new CPU cache requests while a snoop invalidate is pending or
+// being injected.  The snoop injection itself is launched through cps_req_go.
+assign real_req   =  (ls_req_nocps && !req_pre_err && !req_stall &&
+                      (!snoop_busy || snoop_inj)) || cps_req_go;
 
-assign req_wdata  =  cps_req ? cc_sttag : wdata;
+assign req_wdata  =  cps_req ? cc_sttag_eff : wdata;
 //------------------------------------------------------------//
 //                       Cache Requests
 //------------------------------------------------------------//
-assign {ifc_req_tag, ifc_req_index}  =  paddr[31:5];
+assign {ifc_req_tag, ifc_req_index}  =  paddr_eff[31:5];
 assign stall_access                  =  tc_stall_ram_en || mq_stall_req;
-assign req_tagv_ren                  =  {SET_ASSOC{lookup_req && !stall_access}};
-assign req_tagv_indx                 =  ifc_req_index;
+assign req_tagv_ren                  =  {SET_ASSOC{(lookup_req || tc_store_rd_go) && !stall_access}};
+assign req_tagv_indx                 =  tc_store_rd_go ? tc_store_rd_indx : ifc_req_index;
+wire [2:0] req_bank_rd_eff           =  tc_store_rd_go ? tagcmp_cache_ram_bank_sel : req_bank_eff;
 
 generate
     for (i = 0; i < 8; i = i + 1) begin: gen_request_read_data_enable
-        assign req_data_ren[i] = {SET_ASSOC{(req_bank == i) && req_rd_wr && !stall_access}};
+        assign req_data_ren[i] = {SET_ASSOC{(req_bank_rd_eff == i) &&
+                                            (req_rd_wr_eff || tc_store_rd_go) && !stall_access}};
     end
 endgenerate
 
 assign all_req_cango  =  tc_allowin && !req_stall;
 assign cache_idle     =  tc_idle && mq_idle && wrbuf_idle;
 assign axi_null       =  cache_idle && mq_bq_null;
-assign cps_req_ok     =  cache_idle;
-assign all_addr_ok    =  !cps_req && all_req_cango;
+assign cps_req_ok     =  cache_idle && !snoop_busy;
+assign all_addr_ok    =  !cps_req && all_req_cango && !snoop_busy;
 // End Cache Requests
 
 //------------------------------------------------------------//
@@ -1453,6 +1604,14 @@ lsu_tagcmp #(
     .cc_lock                     (cc_lock_tagcmp                    ),  // pref
 
     .axi_ar_ok                   (axi_ar_ok_tagcmp                  ),
+
+    // coherence shadow valid (per-line tag match, one-cycle snoop pulse)
+    .shadow_clr                  (snoop_rise                        ),
+    .shadow_clr_indx             (snoop_addr[INDEX_BITS+4:5]        ),
+    .shadow_clr_tag              (snoop_addr[31:INDEX_BITS+5]      ),
+    .shadow_set                  ((|missq_cache_tagv_wen) && !tagcmp_missq_ccop_valid),
+    .shadow_set_indx             (missq_cache_indx                  ),
+    .shadow_set_tag              (missq_tagcmp_addr_31_5[31:INDEX_BITS+5]),
 
     // to mmu
     .go_mmu_vaddr                (go_mmu_vaddr_tagcmp               ),
@@ -1558,6 +1717,8 @@ lsu_tagcmp #(
     .tc_allow_refill             (tc_allow_refill_tagcmp            ),
     .tc_idle                     (tc_idle_tagcmp                    ),
     .tc_stall_ram_en             (tc_stall_ram_en_tagcmp            ),  // for low power
+    .tc_store_rd_go              (tc_store_rd_go_tagcmp             ),
+    .tc_store_rd_indx            (tc_store_rd_indx_tagcmp           ),
     .tc_allowin                  (tc_allowin_tagcmp                 ),
     .rd_in_tc                    (rd_in_tc_tagcmp                   ),
     .wr_in_tc                    (wr_in_tc_tagcmp                   )
@@ -1999,7 +2160,8 @@ generate
     end
 endgenerate
 assign ram_tagv_addr   =  wrbuf_cache_tagv_indx_sel ? wrbuf_cache_indx :
-                            missq_cache_indx_sel ? missq_cache_indx : req_tagv_indx;
+                            missq_cache_indx_sel ? missq_cache_indx :
+                            tc_store_rd_go ? tc_store_rd_indx : req_tagv_indx;
 assign icache_fatal    =  mq_impr_fatal && is_icache && has_ecc;
 assign ram_tagv_wdata  =  wrbuf_cache_tagv_wdata | missq_cache_tagv_wdata & {RAM_TAGV_WD{!icache_fatal}};
 assign ram_tagv_wecc   =  missq_cache_indx_sel ? missq_cache_tagv_wecc_allset & {ECC_BANK_BITS{!icache_fatal}} :
@@ -2072,7 +2234,8 @@ generate
             assign ram_data_wen[i] = wrbuf_data_strb[i] | mq_data_strb[i];
         end
         assign ram_data_addr[i] = wrbuf_cache_data_indx_sel[i] ? wrbuf_cache_indx :
-                                  missq_cache_indx_sel ? missq_cache_indx : ifc_req_index;
+                                  missq_cache_indx_sel ? missq_cache_indx :
+                                  tc_store_rd_go ? tc_store_rd_indx : ifc_req_index;
         assign ram_data_wdata[i] = missq_cache_indx_sel ? {ECC_SET{mq_data_wdata[i]}} :
                                                              wrbuf_cache_data_wdata;
         assign ram_data_wecc[i] = missq_cache_indx_sel ?

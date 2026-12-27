@@ -18,6 +18,7 @@ import fcntl
 import os
 import select
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -76,22 +77,75 @@ def read_until(fd, marker, timeout=20.0, echo=False):
 
 
 def upload(dev, image_path, no_attach=False, capture_seconds=60.0,
-           console_cmd=None):
+           console_cmd=None, program_fs=None):
     data = open(image_path, 'rb').read()
     print(f"[uart_boot] image {image_path}: {len(data)} bytes", flush=True)
     fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    prog = None
+    prog_log = None
     try:
-        # Start at 115200 8N1
-        set_baud(fd, 115200)
-        termios.tcflush(fd, termios.TCIOFLUSH)
+        # Start at 115200 8N1 using standard termios (termios2 BOTHER
+        # during early boot can race with the CH340 and lose the banner).
+        tio = termios.tcgetattr(fd)
+        tio[0] = 0
+        tio[1] = 0
+        tio[2] = (tio[2] & ~(termios.CSIZE | termios.CSTOPB | termios.PARENB |
+                             getattr(termios, 'CRTSCTS', 0))) \
+                 | termios.CS8 | termios.CREAD | termios.CLOCAL
+        tio[3] = 0
+        tio[4] = termios.B115200
+        tio[5] = termios.B115200
+        tio[6][termios.VMIN] = 0
+        tio[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, tio)
+        if program_fs:
+            # Open the serial port before reprogramming so the very first
+            # BootROM banner bytes are not lost when the FPGA restarts.
+            termios.tcflush(fd, termios.TCIOFLUSH)
+            program_fs = os.path.abspath(program_fs)
+            print(f"[uart_boot] programming {program_fs} ...", flush=True)
+            prog_log = open('/tmp/uart_boot_program.log', 'wb')
+            prog = subprocess.Popen(
+                ['programmer_cli', '-d', 'GW5AT-138B',
+                 '--fsFile', program_fs, '-r', '2'],
+                stdin=subprocess.DEVNULL, stdout=prog_log,
+                stderr=subprocess.STDOUT)
 
-        # If the BootROM is already sitting at its prompt, it may have
-        # printed the banner before we opened the port. Send 'F' regardless.
-        # If it is still initialising the SD card, the UART RX FIFO holds it.
-        print("[uart_boot] sending 'F' to enter flash mode", flush=True)
-        os.write(fd, b'F')
-        # BootROM replies "FAST\r\n" at 115200 before switching to 1.5 Mbps.
-        read_until(fd, b"FAST\r\n", timeout=30.0, echo=True)
+        # The BootROM deinitialises/reinitialises the UART while booting, so
+        # an early 'F' can be discarded.  Wait until it is actively polling
+        # for the flash command, then send one 'F'.  Spamming 'F' before the
+        # poll window can fill the RX FIFO and corrupt the flash handshake.
+        print("[uart_boot] waiting for BootROM prompt...", flush=True)
+        banner = b''
+        poll_start = time.time()
+        last_f = 0.0
+        poll_end = poll_start + 60.0
+        while time.time() < poll_end:
+            now = time.time()
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    chunk = b''
+                if chunk:
+                    banner += chunk
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    if b'FAST' in banner:
+                        break
+            prog_running = (prog is not None and prog.poll() is None)
+            prompt_seen = (b"WAIT=SD BOOT" in banner or
+                           b"TO FLASH" in banner)
+            if prompt_seen and now - last_f > 0.1:
+                try:
+                    os.write(fd, b'F')
+                except OSError:
+                    pass
+                last_f = now
+        if b'FAST' not in banner:
+            raise TimeoutError(f"timeout waiting for FAST, got {banner!r}")
+        print("[uart_boot] entered flash mode", flush=True)
         set_baud(fd, 1500000)
         time.sleep(0.02)
         termios.tcflush(fd, termios.TCIFLUSH)
@@ -130,7 +184,6 @@ def upload(dev, image_path, no_attach=False, capture_seconds=60.0,
         time.sleep(0.005)
         set_baud(fd, 115200)
         time.sleep(0.005)
-        termios.tcflush(fd, termios.TCIFLUSH)
 
         if no_attach:
             print(f"[uart_boot] capturing console for {capture_seconds}s...",
@@ -151,7 +204,7 @@ def upload(dev, image_path, no_attach=False, capture_seconds=60.0,
                         sys.stdout.buffer.flush()
                 if (console_cmd and not cmd_sent and
                         (b'# ' in out[-4096:] or b'/ #' in out[-4096:] or
-                         b'sh-' in out.lower())):
+                         b'$ ' in out[-256:] or b'sh-' in out.lower())):
                     os.write(fd, console_cmd.encode())
                     cmd_sent = True
             return
@@ -186,6 +239,10 @@ def upload(dev, image_path, no_attach=False, capture_seconds=60.0,
         finally:
             termios.tcsetattr(stdin_fd, termios.TCSANOW, old_stdin)
     finally:
+        if prog is not None:
+            prog.wait()
+        if prog_log is not None:
+            prog_log.close()
         os.close(fd)
 
 
@@ -196,6 +253,8 @@ if __name__ == '__main__':
     ap.add_argument('--no-attach', action='store_true')
     ap.add_argument('--capture-seconds', type=float, default=90.0)
     ap.add_argument('--console-cmd', default=None)
+    ap.add_argument('--program', default=None,
+                    help='programmer_cli bitstream (.fs) to reset FPGA first')
     args = ap.parse_args()
     upload(args.dev, args.image, args.no_attach, args.capture_seconds,
-           args.console_cmd)
+           args.console_cmd, args.program)

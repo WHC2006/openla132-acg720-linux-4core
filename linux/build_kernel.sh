@@ -26,17 +26,31 @@ export CROSS_COMPILE
 ROOTFS="$(pwd)/rootfs.cpio.gz"
 OUT="$ROOTFS" KERNEL_DIR="$KERNEL_DIR" ./build_rootfs.sh
 
-# 2. Apply kernel config, DTS and initramfs into the kernel tree
+# 2. Apply kernel patch series into the kernel tree (idempotent)
+shopt -s nullglob
+for p in "$(pwd)/patches"/*.patch; do
+    if patch -d "$KERNEL_DIR" -p1 --dry-run --forward --silent < "$p" >/dev/null 2>&1; then
+        echo "applying patch: $(basename "$p")"
+        patch -d "$KERNEL_DIR" -p1 --forward --silent < "$p"
+    elif patch -d "$KERNEL_DIR" -p1 --dry-run --reverse --silent < "$p" >/dev/null 2>&1; then
+        echo "patch already applied: $(basename "$p")"
+    else
+        echo "failed to apply kernel patch: $p" >&2
+        exit 1
+    fi
+done
+shopt -u nullglob
+
+# 3. Apply kernel config, DTS and initramfs into the kernel tree
 cp config "$KERNEL_DIR/.config"
 cp labcore.dts "$KERNEL_DIR/arch/loongarch/boot/dts/labcore.dts"
 cp dts-Makefile "$KERNEL_DIR/arch/loongarch/boot/dts/Makefile"
 cp "$ROOTFS" "$KERNEL_DIR/rootfs.cpio.gz"
 
-# 3. Build and convert vmlinux to a raw image
+# 4. Build and convert vmlinux to a raw image
 LINUX_DIR="$(pwd)"
 cd "$KERNEL_DIR"
 make ARCH=loongarch CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
-make ARCH=loongarch CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" \
-    arch/loongarch/boot/dts/labcore.dtb vmlinux
+make ARCH=loongarch CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" vmlinux
 "${CROSS_COMPILE}objcopy" -O binary vmlinux "$LINUX_DIR/$OUT"
 echo "wrote $LINUX_DIR/$OUT"

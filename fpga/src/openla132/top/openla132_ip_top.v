@@ -17,7 +17,16 @@
 
 `include "openla132_global.h"
 
-module openla132_ip_top (
+module openla132_ip_top #(
+    parameter HAS_ICC       = 1,
+    parameter ICC_SET_ASSOC = 4,
+    parameter ICC_WAYSIZE   = 4 * (2 ** 10),
+    parameter ICC_ECC_BITS  = 1,
+    parameter HAS_DCC       = 1,
+    parameter DCC_SET_ASSOC = 4,
+    parameter DCC_WAYSIZE   = 4 * (2 ** 10),
+    parameter DCC_ECC_BITS  = 1
+) (
     // ip global clock and reset except debug logic
     input  wire           clk,
     input  wire           hard_resetn,
@@ -27,6 +36,15 @@ module openla132_ip_top (
 
     // interrupt inputs
     input  wire [  7: 0]  ext_int,
+    input  wire           ipi_pending,
+    output wire           ipi_clear,
+
+    // hardware snoop invalidation (shared L2 coherence)
+    input  wire           snoop_req,
+    input  wire [ 31: 0]  snoop_addr,
+    output wire           snoop_ack,
+    input  wire           snoop_ll_clr,
+    output wire           ll_reserved,
 
     // cpu core number
     input  wire [  9: 0]  cpunum,
@@ -166,14 +184,6 @@ module openla132_ip_top (
 //============================================================//
 
 `ifdef CONFIG_MMU
-localparam HAS_ICC       = 1;
-localparam ICC_SET_ASSOC = 4;
-localparam ICC_WAYSIZE   = 4 * (2 ** 10);
-localparam ICC_ECC_BITS  = 1;
-localparam HAS_DCC       = 1;
-localparam DCC_SET_ASSOC = 4;
-localparam DCC_WAYSIZE   = 4 * (2 ** 10);
-localparam DCC_ECC_BITS  = 1;
 localparam MMU_MAX_CACHE_WAYSIZE = 4 * (2 ** 10);
 
 generate
@@ -244,6 +254,13 @@ la132_core x_la132_core (
 
     // interrupt inputs
     .ext_int               (ext_int              ),  // I, 6
+    .ipi_pending           (ipi_pending          ),
+    .ipi_clear             (ipi_clear            ),
+    .snoop_req             (snoop_req            ),
+    .snoop_addr            (snoop_addr           ),
+    .snoop_ack             (snoop_ack            ),
+    .snoop_ll_clr          (snoop_ll_clr         ),
+    .ll_reserved           (ll_reserved          ),
 
     // cpu core number
     .cpunum                (cpunum               ),

@@ -42,6 +42,12 @@ module biu_axi_sysbus #(
 
     input  wire                                              ex_cancel,
 
+    // hardware snoop invalidation (shared L2 coherence)
+    input  wire                                              snoop_req,
+    input  wire [                                    31: 0]  snoop_addr,
+    output wire                                              snoop_ack_d,
+    output wire                                              snoop_ack_i,
+
     // <->ifc
     input  wire                                              fetch_dbgm,
     input  wire [                                    31: 0]  fetch_vaddr,
@@ -1904,6 +1910,9 @@ lsu_cache #(
     .cc_pref           (cc_pref_cache0          ),  // pref
     .cc_lock           (cc_lock_cache0          ),  // lock
     .cc_op_stall       (cc_op_stall_cache0      ),  // for isync
+    .snoop_req         (snoop_req               ),
+    .snoop_addr        (snoop_addr              ),
+    .snoop_ack         (snoop_ack_d             ),
     .cps_req_ok        (cps_req_ok_cache0       ),
     .cps_data_ok       (cps_data_ok_cache0      ),
     .cps_rdata         (cps_rdata_cache0        ),
@@ -2243,6 +2252,9 @@ lsu_cache #(
     .cc_pref           (cc_pref_cache1          ),  // fill
     .cc_lock           (cc_lock_cache1          ),  // lock
     .cc_op_stall       (cc_op_stall_cache1      ),  // for isync
+    .snoop_req         (snoop_req               ),
+    .snoop_addr        (snoop_addr              ),
+    .snoop_ack         (snoop_ack_i             ),
     .cps_req_ok        (cps_req_ok_cache1       ),
     .cps_data_ok       (cps_data_ok_cache1      ),
     .cps_rdata         (cps_rdata_cache1        ),

@@ -1,0 +1,578 @@
+--- a/arch/loongarch/Kconfig
++++ b/arch/loongarch/Kconfig
+@@ -511,9 +511,17 @@
+ 	  This kernel feature allows the kernel to be loaded directly by
+ 	  EFI firmware without the use of a bootloader.
+ 
++config ACG720_SMP
++	bool "4-core OpenLA132 ACG720 SoC SMP support"
++	depends on 32BIT_STANDARD
++	help
++	  Enable SMP on the 4-core OpenLA132 ACG720 FPGA SoC. Secondary
++	  cores are released through the SOC_CTRL boot vector/release
++	  registers and IPIs are delivered through the SOC_CTRL IPIC.
++
+ config SMP
+ 	bool "Multi-Processing support"
+-	depends on 64BIT
++	depends on 64BIT || ACG720_SMP
+ 	help
+ 	  This enables support for systems with more than one CPU. If you have
+ 	  a system with only one CPU, say N. If you have a system with more
+--- a/arch/loongarch/include/asm/loongarch.h
++++ b/arch/loongarch/include/asm/loongarch.h
+@@ -1307,6 +1307,12 @@
+ 	val |= ((uint64_t)data << IOCSR_ANY_SEND_BUF_SHIFT);
+ 	iocsr_write64(val, LOONGARCH_IOCSR_ANY_SEND);
+ }
++#else
++static inline void csr_any_send(unsigned int addr, unsigned int data,
++				unsigned int data_mask, unsigned int cpu)
++{
++	/* 32-bit ACG720 has no Loongson-3 IOCSR cross-core send. */
++}
+ #endif
+ 
+ static inline unsigned int read_csr_excode(void)
+--- a/arch/loongarch/include/asm/smp.h
++++ b/arch/loongarch/include/asm/smp.h
+@@ -34,6 +34,15 @@
+ void loongson_boot_secondary(int cpu, struct task_struct *idle);
+ void loongson_init_secondary(void);
+ void loongson_smp_finish(void);
++#ifdef CONFIG_ACG720_SMP
++void acg720_init_ipi(void);
++void acg720_send_ipi_single(int cpu, unsigned int action);
++void acg720_send_ipi_mask(const struct cpumask *mask, unsigned int action);
++void acg720_smp_setup(void);
++void acg720_prepare_cpus(unsigned int max_cpus);
++void acg720_boot_secondary(int cpu, struct task_struct *idle);
++void acg720_init_secondary(void);
++#endif
+ #ifdef CONFIG_HOTPLUG_CPU
+ int loongson_cpu_disable(void);
+ void loongson_cpu_die(unsigned int cpu);
+--- a/arch/loongarch/include/asm/time.h
++++ b/arch/loongarch/include/asm/time.h
+@@ -15,6 +15,10 @@
+ extern void save_counter(void);
+ extern void sync_counter(void);
+ 
++#ifdef CONFIG_ACG720_SMP
++extern void acg720_save_secondary_counter(int cpu);
++#endif
++
+ static inline unsigned int calc_const_freq(void)
+ {
+ 	unsigned int res;
+--- a/arch/loongarch/kernel/Makefile
++++ b/arch/loongarch/kernel/Makefile
+@@ -54,6 +54,7 @@
+ obj-$(CONFIG_PARAVIRT)		+= paravirt.o
+ 
+ obj-$(CONFIG_SMP)		+= smp.o
++obj-$(CONFIG_ACG720_SMP)	+= smp-acg720.o
+ 
+ obj-$(CONFIG_NUMA)		+= numa.o
+ 
+--- a/arch/loongarch/kernel/head.S
++++ b/arch/loongarch/kernel/head.S
+@@ -37,6 +37,18 @@
+ 
+ #endif
+ 
++	/*
++	 * Fixed entry stub at the very beginning of the raw kernel image.
++	 * BootROM loads the image at 0x00200000 (raw offset 0 == .head.text)
++	 * and jumps there; the PC-relative branch reaches kernel_entry no
++	 * matter how the rest of .text is laid out.
++	 */
++	.section ".head.text", "ax"
++	.align 2
++SYM_CODE_START(kernel_raw_entry)
++	b		kernel_entry
++SYM_CODE_END(kernel_raw_entry)
++
+ 	__REF
+ 
+ 	.align 12
+@@ -48,6 +60,8 @@
+ 	SETUP_MODES	t0
+ 	JUMP_VIRT_ADDR	t0, t1
+ 	SETUP_DMWINS	t0
++	li.w		t0, 0xa0000001
++	csrwr		t0, LOONGARCH_CSR_DMWIN1
+ 
+ 	la.pcrel	t0, __bss_start		# clear .bss
+ 	LONG_S		zero, t0, 0
+@@ -123,6 +137,8 @@
+ 	SETUP_MODES	t0
+ 	JUMP_VIRT_ADDR	t0, t1
+ 	SETUP_DMWINS	t0
++	li.w		t0, 0xa0000001
++	csrwr		t0, LOONGARCH_CSR_DMWIN1
+ 
+ #ifdef CONFIG_PAGE_SIZE_4KB
+ 	LONG_LI		t0, 0
+@@ -130,9 +146,9 @@
+ 	csrxchg		t0, t1, LOONGARCH_CSR_IMPCTL1
+ #endif
+ 	la.pcrel	t0, cpuboot_data
+-	ld.d		tp, t0, CPU_BOOT_TASK
+-	ld.d		sp, t0, CPU_BOOT_STACK
+-	ld.d		u0, t0, CPU_BOOT_OFFSET
++	LONG_L		tp, t0, CPU_BOOT_TASK
++	LONG_L		sp, t0, CPU_BOOT_STACK
++	LONG_L		u0, t0, CPU_BOOT_OFFSET
+ 
+ 	bl		start_secondary
+ 	ASM_BUG()
+--- a/arch/loongarch/kernel/smp.c
++++ b/arch/loongarch/kernel/smp.c
+@@ -190,6 +190,7 @@
+ 			       &temp_foreign_map, &cpu_sibling_map[i]);
+ }
+ 
++#ifndef CONFIG_ACG720_SMP
+ /* Send mailbox buffer via Mail_Send */
+ static void csr_mail_send(uint64_t data, int cpu, int mailbox)
+ {
+@@ -244,6 +245,7 @@
+ 	for_each_cpu(i, mask)
+ 		ipi_write_action(cpu_logical_map(i), (u32)action);
+ }
++#endif /* !CONFIG_ACG720_SMP */
+ 
+ /*
+  * This function sends a 'reschedule' IPI to another CPU.
+@@ -263,6 +265,7 @@
+ }
+ #endif
+ 
++#ifndef CONFIG_ACG720_SMP
+ static irqreturn_t loongson_ipi_interrupt(int irq, void *dev)
+ {
+ 	unsigned int action;
+@@ -306,12 +309,21 @@
+ 	if (r < 0)
+ 		panic("IPI IRQ request failed\n");
+ }
++#endif /* !CONFIG_ACG720_SMP */
+ 
++#ifdef CONFIG_ACG720_SMP
++struct smp_ops mp_ops = {
++	.init_ipi		= acg720_init_ipi,
++	.send_ipi_single	= acg720_send_ipi_single,
++	.send_ipi_mask		= acg720_send_ipi_mask,
++};
++#else
+ struct smp_ops mp_ops = {
+ 	.init_ipi		= loongson_init_ipi,
+ 	.send_ipi_single	= loongson_send_ipi_single,
+ 	.send_ipi_mask		= loongson_send_ipi_mask,
+ };
++#endif
+ 
+ static void __init fdt_smp_setup(void)
+ {
+@@ -349,6 +361,9 @@
+ 
+ void __init loongson_smp_setup(void)
+ {
++#ifdef CONFIG_ACG720_SMP
++	loongson_sysconf.boot_cpu_id = read_csr_cpuid();
++#endif
+ 	fdt_smp_setup();
+ 
+ 	if (loongson_sysconf.cores_per_package == 0)
+@@ -357,13 +372,22 @@
+ 	cpu_data[0].core = cpu_logical_map(0) % loongson_sysconf.cores_per_package;
+ 	cpu_data[0].package = cpu_logical_map(0) / loongson_sysconf.cores_per_package;
+ 
++#ifdef CONFIG_ACG720_SMP
++	acg720_smp_setup();
++#else
+ 	pv_ipi_init();
+ 	iocsr_write32(0xffffffff, LOONGARCH_IOCSR_IPI_EN);
++#endif
+ 	pr_info("Detected %i available CPU(s)\n", loongson_sysconf.nr_cpus);
+ }
+ 
+ void __init loongson_prepare_cpus(unsigned int max_cpus)
+ {
++#ifdef CONFIG_ACG720_SMP
++	acg720_prepare_cpus(max_cpus);
++	per_cpu(cpu_state, smp_processor_id()) = CPU_ONLINE;
++	return;
++#else
+ 	int i = 0;
+ 	int threads_per_core = 0;
+ 
+@@ -388,6 +412,7 @@
+ 
+ 	per_cpu(cpu_state, smp_processor_id()) = CPU_ONLINE;
+ 	cpu_smt_set_num_threads(threads_per_core, threads_per_core);
++#endif
+ }
+ 
+ /*
+@@ -395,6 +420,9 @@
+  */
+ void loongson_boot_secondary(int cpu, struct task_struct *idle)
+ {
++#ifdef CONFIG_ACG720_SMP
++	acg720_boot_secondary(cpu, idle);
++#else
+ 	unsigned long entry;
+ 
+ 	pr_info("Booting CPU#%d...\n", cpu);
+@@ -407,6 +435,7 @@
+ 	csr_mail_send(entry, cpu_logical_map(cpu), 0);
+ 
+ 	loongson_send_ipi_single(cpu, ACTION_BOOT_CPU);
++#endif
+ }
+ 
+ /*
+@@ -420,23 +449,34 @@
+ 
+ 	change_csr_ecfg(ECFG0_IM, imask);
+ 
++#ifdef CONFIG_ACG720_SMP
++	acg720_init_secondary();
++#else
+ 	iocsr_write32(0xffffffff, LOONGARCH_IOCSR_IPI_EN);
++#endif
+ 
+ #ifdef CONFIG_NUMA
+ 	numa_add_cpu(cpu);
+ #endif
+ 	per_cpu(cpu_state, cpu) = CPU_ONLINE;
++#ifdef CONFIG_ACG720_SMP
++	cpu_data[cpu].core = cpu_logical_map(cpu);
++	cpu_data[cpu].package = 0;
++#else
+ 	cpu_data[cpu].core = pptt_enabled ? cpu_data[cpu].core :
+ 		     cpu_logical_map(cpu) % loongson_sysconf.cores_per_package;
+ 	cpu_data[cpu].package = pptt_enabled ? cpu_data[cpu].package :
+ 		     cpu_logical_map(cpu) / loongson_sysconf.cores_per_package;
++#endif
+ 	cpu_data[cpu].global_id = cpu_logical_map(cpu);
+ }
+ 
+ void loongson_smp_finish(void)
+ {
+ 	local_irq_enable();
++#ifndef CONFIG_ACG720_SMP
+ 	iocsr_write64(0, LOONGARCH_IOCSR_MBUF0);
++#endif
+ 	pr_info("CPU#%d finished\n", smp_processor_id());
+ }
+ 
+--- a/arch/loongarch/kernel/time.c
++++ b/arch/loongarch/kernel/time.c
+@@ -12,6 +12,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/sched_clock.h>
++#include <linux/sched.h>
++#include <linux/smp.h>
+ #include <linux/spinlock.h>
+ 
+ #include <asm/cpu-features.h>
+@@ -129,6 +131,36 @@
+ }
+ 
+ static long init_offset;
++#ifdef CONFIG_ACG720_SMP
++/*
++ * ACG720 secondary cores leave reset with their hardware counter near zero
++ * while CPU0 has been running since power-on, so the 64-bit counters are on
++ * different epochs (and CPU0's counter can already be above 2^32).  The
++ * architectural 32-bit CntOffset cannot bridge different high words, so
++ * keep the hardware counters untouched and apply a per-CPU 64-bit software
++ * offset when reading the cycle counter.  CPU0 records its current aligned
++ * count just before releasing a secondary core; the secondary core turns
++ * that into its offset before any timer/clocksource use.
++ */
++static u64 acg720_secondary_base[NR_CPUS];
++static u64 acg720_cycle_offset[NR_CPUS];
++
++static __always_inline u64 acg720_aligned_cycles64(void)
++{
++	unsigned int cpu = read_csr_cpuid() & 0x3u;
++	u64 off = READ_ONCE(acg720_cycle_offset[cpu]);
++
++	return get_cycles64() + off;
++}
++
++void acg720_save_secondary_counter(int cpu)
++{
++	if (cpu > 0 && cpu < NR_CPUS) {
++		acg720_secondary_base[cpu] = acg720_aligned_cycles64();
++		smp_mb();
++	}
++}
++#endif
+ 
+ void save_counter(void)
+ {
+@@ -137,6 +169,23 @@
+ 
+ void sync_counter(void)
+ {
++#ifdef CONFIG_ACG720_SMP
++	unsigned int cpu = read_csr_cpuid() & 0x3u;
++
++	if (cpu != 0) {
++		u64 base = READ_ONCE(acg720_secondary_base[cpu]);
++		u64 raw = get_cycles64();
++
++		if (base && !READ_ONCE(acg720_cycle_offset[cpu])) {
++			WRITE_ONCE(acg720_cycle_offset[cpu], base - raw);
++			smp_mb();
++		}
++		return;
++	}
++
++	/* CPU0 is the reference epoch; leave its hardware counter alone. */
++	return;
++#endif
+ 	/* Ensure counter begin at 0 */
+ 	csr_write(init_offset, LOONGARCH_CSR_CNTC);
+ }
+@@ -198,12 +247,20 @@
+ 
+ static u64 read_const_counter(struct clocksource *clk)
+ {
++#ifdef CONFIG_ACG720_SMP
++	return acg720_aligned_cycles64();
++#else
+ 	return get_cycles64();
++#endif
+ }
+ 
+ static noinstr u64 sched_clock_read(void)
+ {
++#ifdef CONFIG_ACG720_SMP
++	return acg720_aligned_cycles64();
++#else
+ 	return get_cycles64();
++#endif
+ }
+ 
+ static struct clocksource clocksource_const = {
+--- a/arch/loongarch/mm/tlbex.S
++++ b/arch/loongarch/mm/tlbex.S
+@@ -329,11 +329,21 @@
+ 	bnez		t0, nopage_tlb_store
+ 
+ #ifdef CONFIG_SMP
++#ifdef CONFIG_64BIT
+ 	ori		t0, ra, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
++#else
++	PTR_LI		t0, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
++	or		t0, ra, t0
++#endif
+ 	PTE_SC		t0, t1, 0
+ 	beqz		t0, tlb_huge_update_store
++#ifdef CONFIG_64BIT
+ 	ori		t0, ra, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
+ #else
++	PTR_LI		t0, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
++	or		t0, ra, t0
++#endif
++#else
+ #ifdef CONFIG_64BIT
+ 	ori		t0, ra, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
+ #else
+@@ -513,17 +523,15 @@
+ 	beqz		t0, nopage_tlb_modify
+ 
+ #ifdef CONFIG_SMP
+-	ori		t0, ra, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
++	PTR_LI		t0, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
++	or		t0, ra, t0
+ 	PTE_SC		t0, t1, 0
+ 	beqz		t0, tlb_huge_update_modify
+-	ori		t0, ra, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
+-#else
+-#ifdef CONFIG_64BIT
+-	ori		t0, ra, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
++	PTR_LI		t0, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
++	or		t0, ra, t0
+ #else
+ 	PTR_LI		t0, (_PAGE_VALID | _PAGE_DIRTY | _PAGE_MODIFIED)
+ 	or		t0, ra, t0
+-#endif
+ 	PTR_S		t0, t1, 0
+ #endif
+ 	csrrd		ra, LOONGARCH_CSR_ASID
+--- /dev/null
++++ b/arch/loongarch/kernel/smp-acg720.c
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * SMP backend for the 4-core OpenLA132 ACG720 FPGA SoC.
++ *
++ * IPIs are delivered by the SOC_CTRL/IPIC block at 0x1fe02000.  A sender
++ * sets a software action bit for the target CPU and pulses IPI_SEND[cpu].
++ * The target core then sees CSR.ESTAT.IP[12] set (INT_IPI) and clears it
++ * by writing a 1 to that bit; the core's ipi_clear pulse acknowledges the
++ * IPIC pending bit in hardware.
++ */
++#include <linux/atomic.h>
++#include <linux/bitops.h>
++#include <linux/cpumask.h>
++#include <linux/cpu_smt.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irq_work.h>
++#include <linux/mm.h>
++#include <linux/percpu.h>
++#include <linux/sched.h>
++#include <linux/sched/task_stack.h>
++#include <linux/smp.h>
++
++#include <asm/addrspace.h>
++#include <asm/bootinfo.h>
++#include <asm/hardirq.h>
++#include <asm/irq.h>
++#include <asm/loongarch.h>
++#include <asm/smp.h>
++#include <asm/time.h>
++
++#define ACG720_SOC_CTRL_BASE	0x1fe02000UL
++#define ACG720_CORE_RELEASE	0x00
++#define ACG720_CORE_BOOT_PC1	0x04
++#define ACG720_IPI_SEND(cpu)	(0x20 + (cpu) * 4)
++
++static void __iomem * const acg720_ctrl =
++	(void __iomem *)TO_UNCACHE(ACG720_SOC_CTRL_BASE);
++static atomic_t acg720_ipi_action[NR_CPUS];
++void acg720_send_ipi_single(int cpu, unsigned int action)
++{
++	unsigned int hw_cpu = cpu_logical_map(cpu);
++
++	atomic_fetch_or(BIT(action), &acg720_ipi_action[cpu]);
++	smp_mb();
++	writel(1, acg720_ctrl + ACG720_IPI_SEND(hw_cpu));
++}
++
++void acg720_send_ipi_mask(const struct cpumask *mask, unsigned int action)
++{
++	unsigned int cpu;
++
++	for_each_cpu(cpu, mask)
++		acg720_send_ipi_single(cpu, action);
++}
++
++static irqreturn_t acg720_ipi_interrupt(int irq, void *dev)
++{
++	unsigned int cpu = smp_processor_id();
++	unsigned int action;
++
++	for (;;) {
++		action = atomic_xchg(&acg720_ipi_action[cpu], 0);
++
++
++		if (action & SMP_RESCHEDULE) {
++			scheduler_ipi();
++			per_cpu(irq_stat, cpu).ipi_irqs[IPI_RESCHEDULE]++;
++		}
++		if (action & SMP_CALL_FUNCTION) {
++			generic_smp_call_function_interrupt();
++			per_cpu(irq_stat, cpu).ipi_irqs[IPI_CALL_FUNCTION]++;
++		}
++		if (action & SMP_IRQ_WORK) {
++			irq_work_run();
++			per_cpu(irq_stat, cpu).ipi_irqs[IPI_IRQ_WORK]++;
++		}
++
++		/*
++		 * Acknowledge in the core CSR: writing a 1 to ESTAT.IP[12]
++		 * clears the pending interrupt and pulses ipi_clear so that
++		 * SOC_CTRL drops the IPIC pending bit.
++		 */
++		csr_xchg32(BIT(INT_IPI), BIT(INT_IPI), LOONGARCH_CSR_ESTAT);
++		smp_mb();
++		if (!atomic_read(&acg720_ipi_action[cpu]))
++			break;
++	}
++
++	return IRQ_HANDLED;
++}
++
++void __init acg720_init_ipi(void)
++{
++	int r, ipi_irq;
++
++	ipi_irq = get_percpu_irq(INT_IPI);
++	if (ipi_irq < 0)
++		panic("IPI IRQ mapping failed\n");
++
++	irq_set_percpu_devid(ipi_irq);
++	r = request_percpu_irq(ipi_irq, acg720_ipi_interrupt, "IPI", &irq_stat);
++	if (r < 0)
++		panic("IPI IRQ request failed\n");
++}
++
++void __init acg720_smp_setup(void)
++{
++	pr_info("ACG720 SMP: IPIC at 0x%08lx\n", ACG720_SOC_CTRL_BASE);
++}
++
++void __init acg720_prepare_cpus(unsigned int max_cpus)
++{
++	unsigned int cpu;
++
++	cpu_data[0].global_id = cpu_logical_map(0);
++	for (cpu = 0; cpu < loongson_sysconf.nr_cpus; cpu++)
++		set_cpu_present(cpu, true);
++
++	cpu_smt_set_num_threads(1, 1);
++}
++
++void acg720_boot_secondary(int cpu, struct task_struct *idle)
++{
++	unsigned long entry;
++	u32 release;
++
++	if (cpu < 1 || cpu > 3) {
++		pr_err("ACG720: invalid secondary CPU#%d\n", cpu);
++		return;
++	}
++
++	pr_info("Booting CPU#%d...\n", cpu);
++
++	entry = __pa_symbol((unsigned long)&smpboot_entry);
++	cpuboot_data.task = (unsigned long)idle;
++	cpuboot_data.stack = (unsigned long)task_pt_regs(idle);
++	cpuboot_data.offset = per_cpu_offset(cpu);
++	smp_mb();
++
++	acg720_save_secondary_counter(cpu);
++
++	writel((u32)entry,
++	       acg720_ctrl + ACG720_CORE_BOOT_PC1 + (cpu - 1) * 4);
++	smp_mb();
++
++	/*
++	 * Release cores 1..cpu in one cumulative write (bits 1..cpu).
++	 * Avoid read-modify-write here: the SoC control read path has been
++	 * observed to return stale/incorrect release bits, and clearing an
++	 * already released core resets it again.  Boot vectors for each core
++	 * are programmed just before its own release bit is set.
++	 */
++	release = (1u << (cpu + 1)) - 2u;
++	writel(release, acg720_ctrl + ACG720_CORE_RELEASE);
++}
++
++void acg720_init_secondary(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	atomic_set(&acg720_ipi_action[cpu], 0);
++}

@@ -5,7 +5,7 @@
  *   2. If a valid kernel image header is found on the card, wait a short
  *      window for 'F' (UART flash mode); otherwise load the kernel image
  *      from SD into DDR3 at 0x00200000, verify its checksum and jump to
- *      0x0044e000.
+ *      0x00200000.
  *   3. If no valid SD image exists, or 'F' is received, enter UART flash
  *      mode: receive <u32 size> <data> <u32 byte-sum> at 1.5 Mbps, write
  *      the image (header + data blocks) to the SD card, verify by reading
@@ -17,7 +17,8 @@
  *                     offset 8 : u32 payload size (bytes)
  *                     offset 12: u32 byte checksum of payload
  *                     offset 16: u32 load address (0x00200000)
- *                     offset 20: u32 entry address (0x0044e000)
+ *                     offset 20: u32 entry address (0x00200000)
+ *                     offset 24: u32 secondary entry (0 = kernel releases cores)
  *   LBA 2049..      : payload data, 512-byte blocks, last block zero-padded
  *
  * Registers:
@@ -33,9 +34,12 @@ typedef unsigned char u8;
 #define SD_BASE 0x1fe01000u
 #define SD_REG(n) (*(volatile u32 *)(SD_BASE + ((n) << 2)))
 
+#define SOC_CTRL_BASE 0x1fe02000u
+#define SOC_REG(n) (*(volatile u32 *)(SOC_CTRL_BASE + ((n) << 2)))
+
 #define KERNEL_LOAD_ADDR 0x00200000u
 #define BOOTARGS_ADDR    0x00100000u
-#define KERNEL_ENTRY     0x0044e000u
+#define KERNEL_ENTRY     0x00200000u
 #define MAX_IMAGE_SIZE   0x07e00000u
 
 #define SD_HEADER_LBA 2048u
@@ -346,6 +350,19 @@ static int sd_load(void)
     }
     if (acc != sum)
         return -4;
+    /* Optional bare-metal/AMP secondary entry: release cores 1..3 to the
+     * same physical entry. Linux images leave this zero and let the kernel
+     * program per-core CORE_BOOT_PC / CORE_RELEASE itself. */
+    {
+        u32 sec = rd32le(h + 24);
+        if (sec != 0u) {
+            SOC_REG(1) = sec;
+            SOC_REG(2) = sec;
+            SOC_REG(3) = sec;
+            __asm__ __volatile__("dbar 0\n\t" ::: "memory");
+            SOC_REG(0) = 0x0fu;
+        }
+    }
     return (int)size;
 }
 
@@ -366,6 +383,7 @@ static int sd_write_image(u32 size, u32 sum)
     wr32le(h + 12, sum);
     wr32le(h + 16, KERNEL_LOAD_ADDR);
     wr32le(h + 20, KERNEL_ENTRY);
+    wr32le(h + 24, 0u);
     if (sd_write_block(SD_HEADER_LBA, h) != 0u)
         return -1;
 

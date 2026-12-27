@@ -10,7 +10,9 @@ add_file -type verilog src/sd_spi_master.v
 add_file -type verilog src/async_fifo.v
 add_file -type verilog src/axi_cdc_bridge.v
 add_file -type verilog src/axi_ddr3_bridge.v
+add_file -type verilog src/soc_l2_cache.v
 add_file -type verilog src/soc_interconnect.v
+add_file -type verilog src/soc_ctrl.v
 add_file -type verilog src/hdmi_text_terminal.v
 add_file -type verilog src/oddr_serializer.v
 add_file -type verilog src/dvi_encoder.v

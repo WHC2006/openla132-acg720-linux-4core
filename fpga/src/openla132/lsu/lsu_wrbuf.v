@@ -588,8 +588,10 @@ begin
     missq_wrbuf_refill_lru ? missq_wrbuf_way_lock : {SET_ASSOC{1'b0}};
     lru_wen   <= tagcmp_wrbuf_ls_valid ? tagcmp_wrbuf_lru_wen : missq_wrbuf_refill_lru ? 1'b1 : {1'b0};
     lru_clr   <= missq_wrbuf_refill_lru ? missq_wrbuf_lru_clr : {1'b0};
-    dirty_wen <= tagcmp_wrbuf_ls_valid ? tagcmp_wrbuf_wr : missq_wrbuf_refill_lru ? missq_wrbuf_dirty_wen : {1'b0};
-    dirty_wdata <= tagcmp_wrbuf_ls_valid ? tagcmp_wrbuf_wr :
+    // L1 is write-through: a store-hit updates the clean cached copy but
+    // must never mark the line dirty, so evictions/snoops never write back.
+    dirty_wen <= tagcmp_wrbuf_ls_valid ? 1'b0 : missq_wrbuf_refill_lru ? missq_wrbuf_dirty_wen : {1'b0};
+    dirty_wdata <= tagcmp_wrbuf_ls_valid ? 1'b0 :
     missq_wrbuf_refill_lru ? missq_wrbuf_dirty_wdata : {1'b0};
 end
 assign lru_busy  =  lru_wen;

@@ -26,12 +26,29 @@ Files / 文件:
     All original copyright and Mulan PSL v2 headers are preserved.
     从上游 `design/sys/openla132/` 原样复制，保留上游 LICENSE 与
     README_en.md，所有原始版权声明和 Mulan PSL v2 文件头均保持不变。
-  - `fpga/src/csr_cpucfg.v`
-    Modified copy of upstream `csr/csr_cpucfg.v`; the original copyright
-    and Mulan PSL v2 header are retained.  Change: `cpucfg4` counter clock
-    frequency is set to 24 MHz to match the ACG720 core clock.
-    上游 `csr/csr_cpucfg.v` 的修改副本，保留原始版权与 Mulan PSL v2 文件头；
-    修改内容：`cpucfg4` 计数器时钟频率改为 24 MHz，以匹配 ACG720 核心时钟。
+  - Modified copies of upstream OpenLA132 RTL (original copyright and
+    Mulan PSL v2 headers retained), adding 4-core / IPI / coherence support:
+    `fpga/src/csr_cpucfg.v` (`cpucfg4` clock 24 MHz),
+    `csr/csr_regs.v` (CSR `ESTAT.IP[12]` pending/send/clear IPI support),
+    `lsu/lsu_cache.v` (snoop invalidation port/injection),
+    `lsu/lsu_tagcmp.v` (tag/valid/dirty update for snoop invalidation),
+    `lsu/lsu_stage.v` (clear LL/SC `llbit` on snoop),
+    `biu/biu_axi_if.v`, `biu/biu_axi_sysbus.v`,
+    `top/openla132_core.v`, `top/openla132_ip_top.v` (snoop ports and
+    parameterizable 1KB direct-mapped I/D cache geometry, wake on snoop),
+    `libwrapper/openla132_spram.v` and `libwrapper/openla132_spram_bytemask.v`
+    (explicit Gowin SP BSRAM mapping for shallow 1KB L1 cache arrays).
+    上游 OpenLA132 RTL 的修改副本（保留原始版权与 Mulan PSL v2 文件头），
+    用于 4 核/IPI/一致性支持：`csr_cpucfg.v`（`cpucfg4` 时钟 24 MHz）、
+    `csr/csr_regs.v`（CSR `ESTAT.IP[12]` 的 IPI 挂起/发送/清除）、
+    `lsu/lsu_cache.v`（Snoop 失效端口与注入）、`lsu/lsu_tagcmp.v`
+    （Snoop 失效时的 tag/valid/dirty 更新）、`lsu/lsu_stage.v`
+    （Snoop 时清除 LL/SC `llbit`）、`biu/biu_axi_if.v`、
+    `biu/biu_axi_sysbus.v`、`top/openla132_core.v`、
+    `top/openla132_ip_top.v`（Snoop 端口与参数化 1KB 直接映射 I/D
+    Cache、休眠时响应 Snoop 唤醒）、`libwrapper/openla132_spram.v`
+    与 `libwrapper/openla132_spram_bytemask.v`（将浅深度 1KB L1 Cache
+    阵列显式映射到高云 SP BSRAM）。
 
 All other files in `fpga/src/openla132/**` are unmodified copies of the
 upstream OpenLA132 RTL.  Upstream files keep their own headers; nothing in
@@ -52,9 +69,16 @@ unless a file states otherwise.  See `LICENSE`.
 
 Files / 文件:
   - SoC integration and bus adaptation (SoC 集成与总线适配):
-    `fpga/src/soc_top.v`, `soc_interconnect.v`, `soc_pll.v`,
-    `async_fifo.v`, `axi_cdc_bridge.v`, `axi_ddr3_bridge.v`,
-    `uart_16550_bus.v`, `sd_spi_master.v`, `openla132_all.v`
+    `fpga/src/soc_top.v` (4 cores, shared L2, snoop wiring),
+    `soc_interconnect.v` (4-master AXI3 arbiter), `soc_l2_cache.v`
+    (16KB 4-way coherent shared L2), `soc_ctrl.v` (CORE_RELEASE,
+    CORE_BOOT_PC, IPI send/status/clear), `soc_pll.v`, `async_fifo.v`,
+    `axi_cdc_bridge.v`, `axi_ddr3_bridge.v`, `uart_16550_bus.v`,
+    `sd_spi_master.v`, `openla132_all.v`
+  - Resource probe and 4-core bare-metal tests (资源探针与 4 核裸机测试):
+    `fpga/probe/**`, `fpga/fw/tests/4core_test.c`, `fpga/fw/tests/entry.S`,
+    `fpga/fw/tests/build.sh`, `fpga/fw/tests/linker.ld`,
+    `fpga/fw/tests/pack.py`
   - HDMI text terminal and video output (HDMI 文本终端与视频输出):
     `fpga/src/hdmi_text_terminal.v`, `char_ram.v`, `font_rom.v`,
     `dvi_encoder.v` (soft TMDS encoder + serializer wrapper),
@@ -75,9 +99,10 @@ Files / 文件:
   - DDR3 IP generation configuration (DDR3 IP 生成配置/脚本):
     `fpga/ip/gen_ddr3_ip.tcl`, `fpga/ip/README.md`
   - Linux config, device tree and build scripts (内核配置、设备树与构建脚本):
-    `linux/config`, `linux/labcore.dts`, `linux/dts-Makefile`,
-    `linux/build_kernel.sh`, `linux/build_rootfs.sh`,
-    `linux/rootfs/**`
+    `linux/config`, `linux/labcore.dts` (4 CPUs, cpuic, SOC_CTRL/IPIC),
+    `linux/dts-Makefile`, `linux/patches/0001-acg720-la32-smp.patch`
+    (LA32 SMP / ACG720 IPI backend / 32-bit entry stub), `linux/build_kernel.sh`,
+    `linux/build_rootfs.sh`, `linux/rootfs/**`
   - Repository documentation (仓库文档):
     `README.md`, `NOTICE`, `.gitignore`
 
@@ -167,5 +192,6 @@ Excluded via `.gitignore` / 通过 `.gitignore` 排除:
     高云生成/加密 IP
   - Gowin EDA temporary and implementation outputs (`fpga/impl/`, logs)
     高云 EDA 临时与实现产物
-  - Prebuilt binaries/bitstreams (`prebuilt/`, `*.fs.gz`, kernel images)
-    预编译二进制/比特流
+  - Prebuilt binaries/bitstreams (`prebuilt/`, `*.fs.gz`, kernel images,
+    bare-metal `*.bin`/`*.elf`/`*.flat`/`*.img`)
+    预编译二进制/比特流（包括裸机测试镜像）

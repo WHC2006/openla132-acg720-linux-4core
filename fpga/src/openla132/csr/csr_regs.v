@@ -40,6 +40,8 @@ module csr_regs #(
     input  wire [                                       9: 0]  cpunum,
     input  wire [                                      31: 0]  boot_pc,
     input  wire [                                       7: 0]  ext_int,
+    input  wire                                                ipi_pending,
+    output wire                                                ipi_clear,
     input  wire                                                ex_cancel,
     input  wire                                                rtu_lsu_commit,
     input  wire                                                rtu_lsu_allowin,
@@ -274,6 +276,8 @@ genvar i;
 `endif
     reg [ 31: 0] save0_r;
     reg [ 31: 0] save1_r;
+    reg [ 31: 0] save2_r;
+    reg [ 31: 0] save3_r;
     reg userdef_dccbp;
     reg userdef_iccbp;
     reg userdef_nowrap;
@@ -478,6 +482,8 @@ genvar i;
 `endif
     wire [ 31: 0] csr_csr30;
     wire [ 31: 0] csr_csr31;
+    wire [ 31: 0] csr_csr32;
+    wire [ 31: 0] csr_csr33;
     wire [ 31: 0] csr_csr40;
     wire [ 31: 0] csr_csr41;
     wire [ 31: 0] csr_csr42;
@@ -569,6 +575,8 @@ genvar i;
 `endif
     wire csr30_ren;
     wire csr31_ren;
+    wire csr32_ren;
+    wire csr33_ren;
     wire csr40_ren;
     wire csr41_ren;
     wire csr42_ren;
@@ -618,6 +626,8 @@ genvar i;
 `endif
     wire csr30_wen;
     wire csr31_wen;
+    wire csr32_wen;
+    wire csr33_wen;
     wire csr40_wen;
     wire csr41_wen;
     wire csr43_wen;
@@ -1069,6 +1079,8 @@ assign csr23_ren   =  lisa_csrrd && csr_num==14'h23 ;
 `endif
 assign csr30_ren   =  lisa_csrrd && csr_num==14'h30 ;
 assign csr31_ren   =  lisa_csrrd && csr_num==14'h31 ;
+assign csr32_ren   =  lisa_csrrd && csr_num==14'h32 ;
+assign csr33_ren   =  lisa_csrrd && csr_num==14'h33 ;
 assign csr40_ren   =  lisa_csrrd && csr_num==14'h40 ;
 assign csr41_ren   =  lisa_csrrd && csr_num==14'h41 ;
 assign csr42_ren   =  lisa_csrrd && csr_num==14'h42 ;
@@ -1139,6 +1151,8 @@ assign csrrd_result  =  ( {32{csr0_ren  }} & csr_csr0  )
 `endif
                         | ( {32{csr30_ren }} & csr_csr30 )
                         | ( {32{csr31_ren }} & csr_csr31 )
+                        | ( {32{csr32_ren }} & csr_csr32 )
+                        | ( {32{csr33_ren }} & csr_csr33 )
                         | ( {32{csr40_ren }} & csr_csr40 )
                         | ( {32{csr41_ren }} & csr_csr41 )
                         | ( {32{csr42_ren }} & csr_csr42 )
@@ -1201,6 +1215,8 @@ assign csr1d_wen   =  csr_wen&&csr_num==14'h1d ;
 `endif
 assign csr30_wen   =  csr_wen&&csr_num==14'h30 ;
 assign csr31_wen   =  csr_wen&&csr_num==14'h31 ;
+assign csr32_wen   =  csr_wen&&csr_num==14'h32 ;
+assign csr33_wen   =  csr_wen&&csr_num==14'h33 ;
 assign csr40_wen   =  csr_wen&&csr_num==14'h40 ;
 assign csr41_wen   =  csr_wen&&csr_num==14'h41 ;
 assign csr43_wen   =  csr_wen&&csr_num==14'h43 ;
@@ -1500,7 +1516,16 @@ end
 always @ ( posedge clk_ng )
 begin
     // ip_r[12:2]
-    ip_r[12] <= 1'b0;  // no ipi for open132e
+    // IPI pending comes from the SoC IPIC; writing ESTAT.IP[12]=1 clears it.
+    if(reset) begin
+        ip_r[12] <= 1'b0;
+    end
+    else if(csr5_wen && csr_wrmask[12] && csr_wrdata[12]) begin
+        ip_r[12] <= 1'b0;
+    end
+    else if(ipi_pending) begin
+        ip_r[12] <= 1'b1;
+    end
     if(reset) begin  // TI
         ip_r[11] <= 1'b0;
     end
@@ -1549,8 +1574,10 @@ assign csr_csr23  =  32'h0000_0071;  // One fully associative eight-entry TLB.
 // End csr22-csr23: MMU Config
 `endif
 
-// csr30: save0
-// csr31: save1
+// csr30: save0 (KS0)
+// csr31: save1 (KS1)
+// csr32: save2 (KS2)
+// csr33: save3 (KS3 / PERCPU_BASE_KS)
 
 //------------------------------------------------------------//
 //                       csr40: TimerID
@@ -1967,6 +1994,7 @@ assign ctrl_null_cg   =  csr_csrff_napen;
 assign ctrl_ie        =  csr_csr0_ie;
 assign ctrl_im        =  csr_csr4_im;
 assign ctrl_ip        =  csr_csr5_ip;
+assign ipi_clear      =  csr5_wen && csr_wrmask[12] && csr_wrdata[12];
 
 assign ctrl_csraf_dc  =  csr_csraf_dc;
 assign ctrl_lisa_vs   =  csr_csr4_vs;
@@ -2157,6 +2185,36 @@ begin
     end
 end
 // End csr31: save1
+
+//------------------------------------------------------------//
+//                        csr32: save2
+//------------------------------------------------------------//
+assign csr_csr32  =  save2_r;
+always @ ( posedge clk_cr )
+begin
+    if(data_reset) begin
+        save2_r <= 32'd0;
+    end
+    else if(csr32_wen) begin
+        save2_r <= ctrl_wrmask&ctrl_wrdata | ~ctrl_wrmask&save2_r;
+    end
+end
+// End csr32: save2
+
+//------------------------------------------------------------//
+//                        csr33: save3
+//------------------------------------------------------------//
+assign csr_csr33  =  save3_r;
+always @ ( posedge clk_cr )
+begin
+    if(data_reset) begin
+        save3_r <= 32'd0;
+    end
+    else if(csr33_wen) begin
+        save3_r <= ctrl_wrmask&ctrl_wrdata | ~ctrl_wrmask&save3_r;
+    end
+end
+// End csr33: save3
 
 //------------------------------------------------------------//
 //                       csr94: Merrera

@@ -25,3 +25,14 @@ __pycache__/
 *.pyc
 linux-7.2.3/
 *.tar.xz
+
+# Bare-metal test build outputs
+fpga/fw/tests/*.bin
+fpga/fw/tests/*.elf
+fpga/fw/tests/*.flat
+fpga/fw/tests/*.img
+
+# Resource probe outputs
+fpga/probe/*.pid
+fpga/probe/*.log
+fpga/probe/impl/

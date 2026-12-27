@@ -1,4 +1,6 @@
-# ACG720 GW5AT-138k 4-Core LA32 Linux SoC — 4x OpenLA132 + DDR3 + UART + HDMI Terminal
+# ACG720 GW5AT-138k 4-Core LA32 Linux SoC — 4x OpenLA132 + Coherent L2 + DDR3 + UART + HDMI Terminal
+
+4 核 OpenLA132 + 硬件 Snoop 一致性共享 L2 + LA32 SMP Linux 的 ACG720 移植版本。
 
 
 
@@ -7,7 +9,9 @@
 | English | 中文 |
 |---------|------|
 | A minimal 32-bit LoongArch (LA32) Linux system on the **CoreCourse ACG720** (Gowin **GW5AT-LV138PG484AC1/I0**, GW5AT-138B) FPGA board. | 在 **CoreCourse ACG720**（高云 **GW5AT-LV138PG484AC1/I0**，GW5AT-138B）FPGA 开发板上实现的最小 32 位 LoongArch（LA32）Linux 系统。 |
-| **CPU**: OpenLA132 (`loongarch,la132`) with MMU and 16KB I/D caches, 24 MHz core clock. | **CPU**：OpenLA132（`loongarch,la132`），带 MMU 和 16KB I/D Cache，核心时钟 24 MHz。 |
+| **CPU**: 4× OpenLA132 (`loongarch,la132`) cores with MMU, 1KB direct-mapped write-through I/D L1 caches, 24 MHz core clock. | **CPU**：4 个 OpenLA132（`loongarch,la132`）核心，带 MMU、每核 1KB 直接映射写穿 I/D L1 Cache，核心时钟 24 MHz。 |
+| **Coherence / L2**: Shared 16KB 4-way 32B-line coherent L2 (`soc_l2_cache.v`); L1 stores are write-through/non-allocating and every RAM write broadcasts hardware snoop invalidates to all active L1 I/D caches; snoop invalidation also clears LL/SC reservations. | **一致性与 L2**：共享 16KB 4 路 32 字节行一致 L2（`soc_l2_cache.v`）；L1 写操作写穿/不分配，所有 RAM 写广播硬件 Snoop 使所有活动核心的 L1 I/D Cache 行失效，并使 LL/SC 保留位失效。 |
+| **SMP**: LA32 Linux SMP (`CONFIG_ACG720_SMP`, `CONFIG_SMP`, up to 4 CPUs); per-core boot PC/release and IPI controller in `SOC_CTRL/IPIC` at `0x1fe02000`. | **SMP**：LA32 Linux SMP（`CONFIG_ACG720_SMP`、`CONFIG_SMP`，最多 4 核）；每核启动地址/释放与 IPI 控制器位于 `SOC_CTRL/IPIC`（`0x1fe02000`）。 |
 | **Memory**: On-board DDR3 via Gowin DDR3 IP (200 MHz `memory_clk`) + AXI CDC bridge; ~128 MB available to Linux. | **内存**：板载 DDR3，通过高云 DDR3 IP（200 MHz `memory_clk`）+ AXI CDC 桥接，内核可用约 128 MB。 |
 | **Serial**: 16550A-compatible UART at `0x1fe00000`, 115200 8N1 console. | **串口**：16550A 兼容 UART（`0x1fe00000`），115200 8N1 控制台。 |
 | **microSD**: On-board microSD socket driven in SPI mode (`sd_spi_master.v`, 0x1fe01000); supports SDHC/SDXC cards (tested with 32GB); raw sector access (no filesystem needed). | **microSD**：板载 microSD 卡槽，以 SPI 模式驱动（`sd_spi_master.v`，0x1fe01000）；支持 SDHC/SDXC（已用 32GB 卡验证）；直接读写原始扇区（无需文件系统）。 |
@@ -19,23 +23,25 @@
 ## Repository Layout / 仓库结构
 
 ```
-acg720-linux/
+acg720-linux-4core/
 ├── fpga/
 │   ├── build.tcl / pnr.tcl       # Gowin EDA synthesis / place-and-route scripts | 高云 EDA 综合/布局布线脚本
-│   ├── src/                      # SoC RTL (soc_top, PLL, UART, SD SPI, HDMI terminal, ...) | SoC RTL
-│   │   └── openla132/            # OpenLA132 core sources (copied from OpenLACores) | OpenLA132 核源码
+│   ├── src/                      # SoC RTL (soc_top, soc_l2_cache, soc_ctrl, 4-master interconnect, ...) | SoC RTL
+│   │   └── openla132/            # 4× OpenLA132 cores + snoop-invalidation modifications | 4 核 OpenLA132 与 Snoop 修改
+│   ├── probe/                    # Resource probe for L1 cache geometry | L1 Cache 配置资源探针
 │   ├── ip/
 │   │   ├── gen_ddr3_ip.tcl       # Gowin DDR3 IP generation script (IP not committed) | IP 生成脚本（IP 本体不提交）
 │   │   └── README.md             # DDR3 IP generation instructions | DDR3 IP 生成说明
-│   ├── fw/                       # BootROM source, linker script, font ROM | BootROM 源码、链接脚本、字体 ROM
+│   ├── fw/                       # BootROM source, linker script, font ROM, 4-core bare-metal tests | BootROM、字体与 4 核裸机测试
 │   └── tools/
 │       ├── build_bootrom.sh      # Build BootROM -> bootrom.hex | 编译 BootROM
 │       ├── build_fpga.sh         # Run gw_sh to generate project.fs | 调用 gw_sh 生成 bitstream
 │       ├── flash.sh              # Flash the bitstream with programmer_cli | 烧录比特流
 │       └── uart_boot.py          # Flash kernel.bin to SD over UART, then attach console | 串口烧录内核到 SD 卡并进入控制台
 ├── linux/
-│   ├── config                    # Trimmed kernel .config | 裁剪后的内核配置
-│   ├── labcore.dts               # Board DTS (LA132, 24MHz clock, UART, 128MB RAM) | 板级设备树
+│   ├── config                    # Trimmed kernel .config (LA32 + SMP + ACG720_SMP) | 裁剪后的内核配置
+│   ├── patches/                  # Kernel patch series applied by build_kernel.sh | build_kernel.sh 自动应用的内核补丁
+│   ├── labcore.dts               # Board DTS (4 CPUs, 24MHz clock, UART, SOC_CTRL, 128MB RAM) | 板级设备树
 │   ├── dts-Makefile              # dts Makefile adding labcore.dtb | 添加 labcore.dtb 的 Makefile
 │   ├── rootfs/                   # lazybox initramfs /etc (inittab, profile) | initramfs 配置
 │   ├── build_rootfs.sh           # Generate rootfs.cpio.gz | 生成 initramfs
@@ -135,13 +141,13 @@ make PROFILE=full STATIC=1 CC=/path/to/loongarch32s-unknown-linux-gnusf-gcc lazy
 # Then build the kernel + initramfs | 再构建内核与 initramfs
 cd /path/to/openla132-gowin-linux/linux
 LAZYBOX=/path/to/lazybox/lazybox ./build_kernel.sh
-# output: fpga/fw/kernel.bin (raw binary, load 0x00200000, entry 0x0044e000)
-# 产物：fpga/fw/kernel.bin（原始二进制，加载地址 0x00200000，入口 0x0044e000）
+# output: fpga/fw/kernel.bin (raw binary, load/entry 0x00200000; head stub branches to kernel_entry)
+# 产物：fpga/fw/kernel.bin（原始二进制，加载/入口地址均为 0x00200000；头部桩代码跳转到 kernel_entry）
 ```
 
 | English | 中文 |
 |---------|------|
-| The script builds lazybox initramfs, installs `.config`, `labcore.dts`, `dts-Makefile`, runs `make ARCH=loongarch ... vmlinux`, then `objcopy -O binary`. To rebuild only the initramfs: | 脚本会：生成 lazybox initramfs -> 覆盖 `.config`、`labcore.dts`、`dts-Makefile` -> 执行 `make ARCH=loongarch ... vmlinux` -> `objcopy -O binary`。单独重建 initramfs： |
+| The script applies `patches/*.patch` idempotently to the Linux tree, builds lazybox initramfs, installs `.config`, `labcore.dts`, `dts-Makefile`, runs `make ARCH=loongarch ... vmlinux`, then `objcopy -O binary`. The raw kernel starts with a `.head.text` stub so the physical entry is always the load address `0x00200000`, independent of kernel size. To rebuild only the initramfs: | 脚本会：幂等应用 `patches/*.patch` 到内核树 -> 生成 lazybox initramfs -> 覆盖 `.config`、`labcore.dts`、`dts-Makefile` -> 执行 `make ARCH=loongarch ... vmlinux` -> `objcopy -O binary`。原始内核开头带 `.head.text` 跳转桩，因此物理入口固定为加载地址 `0x00200000`，不随内核大小变化。单独重建 initramfs： |
 
 ```bash
 cd linux
@@ -156,10 +162,11 @@ LAZYBOX=/path/to/lazybox/lazybox KERNEL_DIR=../../linux-7.2.3 ./build_rootfs.sh
 |------|------|
 | `0x00100000` | bootargs string (written by BootROM, read by kernel) / bootargs 字符串（BootROM 写入，内核读取） |
 | `0x00200000` | `kernel.bin` load address / 内核加载地址 |
-| `0x0044e000` | Kernel entry (`vmlinux` ELF entry offset `0x24e000`) / 内核入口 |
+| `0x00200000` | Kernel/Test entry (`.head.text` stub at raw offset 0 branches to `kernel_entry`) / 内核与测试入口 |
 | `0x1c000000` | BootROM (8KB, `bootrom.v` initializes 2048 words from `fw/bootrom.hex`) / BootROM |
 | `0x1fe00000` | 16550A UART (`reg-shift=2`, IRQ 2) |
 | `0x1fe01000` | microSD SPI master (`sd_spi_master.v`: CTRL, DIV, TXDATA, RXDATA, STATUS) |
+| `0x1fe02000` | `SOC_CTRL`/`IPIC`: `+0x00` CORE_RELEASE, `+0x04/+0x08/+0x0c` CORE_BOOT_PC1..3, `+0x10` CORE_STATUS, `+0x20..+0x2c` IPI_SEND[0..3], `+0x30..+0x3c` IPI_STATUS[0..3], `+0x40..+0x4c` IPI_CLEAR[0..3] |
 
 | English | 中文 |
 |---------|------|
@@ -170,7 +177,7 @@ LAZYBOX=/path/to/lazybox/lazybox KERNEL_DIR=../../linux-7.2.3 ./build_rootfs.sh
 | 1 | Power-on at 115200 baud, print `LA32-ACG720 BOOTROM`, initialise microSD in SPI mode (400kHz init -> 6MHz working clock): print `SD OK (SDHC/SDXC)` or `SD FAIL`. | 上电默认 115200 baud，打印 `LA32-ACG720 BOOTROM`，以 SPI 模式初始化 microSD（400kHz 初始化 -> 6MHz 工作时钟）：打印 `SD OK (SDHC/SDXC)` 或 `SD FAIL`。 |
 | 2 | If a valid image header exists (LBA 2048, magic `LA32IMG\0`), print `SD IMAGE FOUND` / `F=FLASH, WAIT=SD BOOT` and wait ~2s for host `F`; otherwise print `SD NO IMAGE` and wait indefinitely for `SEND 'F' TO FLASH`. | 如果存在有效镜像头（LBA 2048，magic `LA32IMG\0`），打印 `SD IMAGE FOUND` / `F=FLASH, WAIT=SD BOOT` 并等待约 1 秒接收主机 `F`；否则打印 `SD NO IMAGE` 并一直等待 `SEND 'F' TO FLASH`。 |
 | 3 | Flash mode: `F` -> BootROM prints `FAST` at 115200, switches to 1.5 Mbps; host sends `<u32 length> <data> <u32 byte-sum>`. BootROM checks the sum, writes header (LBA 2048) + payload blocks (LBA 2049..) to SD, prints `OK`, restores 115200. | 烧录模式：收到 `F` 后 BootROM 在 115200 下打印 `FAST`，切到 1.5 Mbps；主机发送 `<u32 长度> <数据> <u32 字节和>`。BootROM 校验字节和，把镜像头（LBA 2048）+ 数据块（LBA 2049 起）写入 SD 卡，打印 `OK`，恢复 115200。 |
-| 4 | Boot: BootROM reads the header + image from SD into DDR3 `0x00200000`, verifies the byte sum, sets `a0=0, a1=bootargs` and jumps to `0x0044e000`. (After flashing it reloads the image from SD to verify it.) | 启动：BootROM 从 SD 卡读取镜像头+数据到 DDR3 `0x00200000`，校验字节和，设置 `a0=0, a1=bootargs 指针` 后跳转到 `0x0044e000`。（烧录完成后同样从 SD 卡重新加载并校验，确认 SD 启动链路可用。） |
+| 4 | Boot: BootROM reads the header + image from SD into DDR3 `0x00200000`, verifies the byte sum, sets `a0=0, a1=bootargs` and jumps to `0x00200000`. (After flashing it reloads the image from SD to verify it.) | 启动：BootROM 从 SD 卡读取镜像头+数据到 DDR3 `0x00200000`，校验字节和，设置 `a0=0, a1=bootargs 指针` 后跳转到 `0x00200000`。（烧录完成后同样从 SD 卡重新加载并校验，确认 SD 启动链路可用。） |
 
 | SD layout / SD 卡布局 | Offset / 偏移 | Content / 内容 |
 |------|------|------|
@@ -178,16 +185,19 @@ LAZYBOX=/path/to/lazybox/lazybox KERNEL_DIR=../../linux-7.2.3 ./build_rootfs.sh
 | | +8 | `u32` payload size in bytes / 镜像字节数 |
 | | +12 | `u32` byte-sum checksum / 字节和校验 |
 | | +16 | `u32` load address `0x00200000` / 加载地址 |
-| | +20 | `u32` entry address `0x0044e000` / 入口地址 |
+| | +20 | `u32` entry address `0x00200000` / 入口地址 |
+| | +24 | `u32` secondary entry (set to `0x00200000` in `4core_test.img` for direct SD programming; BootROM's UART flash path writes `0`, and the 4-core test releases cores 1..3 itself via `SOC_CTRL`) / 次级核入口（直接写 SD 的 `4core_test.img` 中为 `0x00200000`；BootROM 串口烧录路径写 `0`，4 核测试由 Core0 通过 `SOC_CTRL` 自行释放 Core1..3） |
 | Data LBA 2049.. | — | raw kernel image, 512-byte blocks, last block zero-padded / 原始内核镜像，512 字节块，最后一块补零 |
 
 ### CPU and Bus / CPU 与总线
 
 | English | 中文 |
 |---------|------|
-| `soc_top.v` instantiates the OpenLA132 core (`openla132_all.v` includes all RTL under `src/openla132/` in order, overriding with `src/csr_cpucfg.v` to declare `cpucfg4` at 24 MHz), running at 24 MHz; AXI transactions go through `soc_interconnect.v` to UART / BootROM / DDR3. | `soc_top.v` 例化 OpenLA132 核（`openla132_all.v` 按顺序 include `src/openla132/` 下全部 RTL，并覆盖使用 `src/csr_cpucfg.v` 把 `cpucfg4` 主频声明改为 24 MHz），24 MHz 工作；AXI 访问经 `soc_interconnect.v` 分流到 UART / BootROM / DDR3。 |
-| `axi_cdc_bridge.v` crosses the 24 MHz AXI requests into the `soc_clk` (DDR3 user clock) domain; `axi_ddr3_bridge.v` adapts them to the Gowin DDR3 IP native command/data interface. | `axi_cdc_bridge.v` 将 24 MHz 域 AXI 请求跨时钟域到 `soc_clk`（DDR3 用户时钟）域，由 `axi_ddr3_bridge.v` 接高云 DDR3 IP 的原生命令/数据接口。 |
-| Reset: after POR + all PLL locks + DDR calibration complete, `core_rst` / `soc_rst` are released. | 复位：上电 POR + 各 PLL lock + DDR 校准完成后产生 `core_rst` / `soc_rst`。 |
+| `soc_top.v` instantiates 4× `openla132_ip_top` (per-core `cpunum`, `boot_pc`, reset/release, parallel IPI and snoop ports), each with 1KB direct-mapped write-through I/D L1 caches (parameterized `ICC/DCC_SET_ASSOC=1`, `WAY_SIZE=1024`). | `soc_top.v` 例化 4 个 `openla132_ip_top`（独立 `cpunum`、`boot_pc`、复位释放、IPI 与 Snoop 端口），每核 L1 I/D Cache 配置为 1KB 直接映射写穿（`ICC/DCC_SET_ASSOC=1`、`WAY_SIZE=1024`）。 |
+| `soc_l2_cache.v` sits between the 4 core AXI3 masters and `soc_interconnect.v`: 16KB 4-way 32B-line shared L2. Any RAM store from any core triggers a parallel broadcast hardware snoop (`snoop_req`/`snoop_addr`/`snoop_ack`) to all active L1 I/D caches; L1 injection invalidates matching lines and clears LL/SC reservations (`snoop_ll_clr`), then the L2 line is invalidated before the DDR3 write. Read and write channels are independent so reads can complete while a write waits for snoops. Non-RAM peripheral accesses bypass the L2 cache and snoops. | `soc_l2_cache.v` 位于 4 个核心 AXI3 主口与 `soc_interconnect.v` 之间，为 16KB 4 路 32 字节行共享 L2。任意核心对 RAM 的写操作并行广播硬件 Snoop（`snoop_req`/`snoop_addr`/`snoop_ack`）到所有活动核心的 L1 I/D Cache；L1 注入使匹配行失效并使 LL/SC 保留失效（`snoop_ll_clr`），随后 L2 失效对应行再写 DDR3。读写通道独立，写等待 Snoop 时读请求仍可完成。非 RAM 外设访问绕过 L2 缓存与 Snoop。 |
+| `soc_interconnect.v` is a 4-master AXI3 arbiter (transaction-locked round-robin per read/write channel) routing DDR3 via `axi_cdc_bridge.v` (24 MHz -> `soc_clk`) and `axi_ddr3_bridge.v` (Gowin DDR3 IP) and simple peripheral buses to BootROM/UART/microSD/`SOC_CTRL`. | `soc_interconnect.v` 为 4 主 AXI3 仲裁器（读写通道各自事务锁定的轮询仲裁），经 `axi_cdc_bridge.v`（24 MHz -> `soc_clk`）与 `axi_ddr3_bridge.v`（高云 DDR3 IP）访问 DDR3，并把外设简单总线分发到 BootROM/UART/microSD/`SOC_CTRL`。 |
+| `soc_ctrl.v` implements `CORE_RELEASE`, `CORE_BOOT_PC1..3`, `CORE_STATUS` and IPI send/status/clear. Core0 boots from BootROM at `0x1c000000`; cores 1..3 stay in reset until released, then fetch from their `CORE_BOOT_PC`. A core CSR write of 1 to `ESTAT.IP[12]` clears its IPI pending in both the CSR and IPIC (`ipi_clear`). | `soc_ctrl.v` 实现 `CORE_RELEASE`、`CORE_BOOT_PC1..3`、`CORE_STATUS` 与 IPI 发送/状态/清除。Core0 从 `0x1c000000` BootROM 启动；Core1..3 默认保持复位，释放后从各自 `CORE_BOOT_PC` 取指。核心向 `ESTAT.IP[12]` 写 1 会同时清除 CSR 与 IPIC 挂起位（`ipi_clear`）。 |
+| Reset: after POR + all PLL locks + DDR calibration complete, `core_rst` / `soc_rst` are released. Each core's hard reset is `~(core_rst | ~CORE_RELEASE[i])`. Snoop requests keep a sleeping core's clock enabled (`clk_slp_en` includes `snoop_req`) so idle CPUs still acknowledge invalidations without deadlock. | 复位：上电 POR + 各 PLL lock + DDR 校准完成后产生 `core_rst` / `soc_rst`。每核硬复位为 `~(core_rst | ~CORE_RELEASE[i])`。Snoop 请求会保持休眠核心时钟开启（`clk_slp_en` 包含 `snoop_req`），避免空闲核无法响应失效而死锁。 |
 
 ### HDMI Text Terminal / HDMI 文本终端
 
@@ -212,9 +222,33 @@ LAZYBOX=/path/to/lazybox/lazybox KERNEL_DIR=../../linux-7.2.3 ./build_rootfs.sh
 | English | 中文 |
 |---------|------|
 | `CONFIG_32BIT=y`, `CONFIG_MMU=y`; unused drivers trimmed; 8250 serial + early console are enough to boot. | `CONFIG_32BIT=y`、`CONFIG_MMU=y`，裁剪掉不需要的驱动，串口 8250 + 早期控制台即可启动。 |
-| Device tree `labcore.dts`: `memory` 128MB (`0x00000000, 0x08000000`), CPU `loongarch,la132`, UART `ns16550a @ 0x1fe00000`, `clock-frequency = 24000000`, `reg-shift = 2`. | 设备树 `labcore.dts`：`memory` 128MB（`0x00000000, 0x08000000`），CPU `loongarch,la132`，UART `ns16550a @ 0x1fe00000`，`clock-frequency = 24000000`，`reg-shift = 2`。 |
+| Device tree `labcore.dts`: `memory` 128MB (`0x00000000, 0x08000000`), four `cpu@0..3` (`loongarch,la132`, `enable-method = "acg720,soc-ctrl"`), `cpuic` (`loongson,cpu-interrupt-controller`), UART `ns16550a @ 0x1fe00000` (IRQ 2), `soc-ctrl@1fe02000`, `clock-frequency = 24000000`, `reg-shift = 2`. | 设备树 `labcore.dts`：`memory` 128MB（`0x00000000, 0x08000000`）、4 个 `cpu@0..3`（`loongarch,la132`，`enable-method = "acg720,soc-ctrl"`）、`cpuic`（`loongson,cpu-interrupt-controller`）、UART `ns16550a @ 0x1fe00000`（IRQ 2）、`soc-ctrl@1fe02000`，`clock-frequency = 24000000`，`reg-shift = 2`。 |
+| LA32 SMP support: `CONFIG_ACG720_SMP=y`, `CONFIG_SMP=y`; `arch/loongarch/kernel/smp-acg720.c` provides IPI send/ack (`SOC_CTRL`, `ESTAT.IP[12]`) and secondary release (`CORE_BOOT_PC`/`CORE_RELEASE`); `head.S` `smpboot_entry` uses 32-bit `LONG_L` loads; `tlbex.S` uses `PTR_LI` for 32-bit PTE bits with `CONFIG_SMP`. All changes are maintained in `linux/patches/` and applied automatically by `build_kernel.sh`. | LA32 SMP 支持：`CONFIG_ACG720_SMP=y`、`CONFIG_SMP=y`；`arch/loongarch/kernel/smp-acg720.c` 实现 IPI 发送/确认（`SOC_CTRL`、`ESTAT.IP[12]`）与次级核释放（`CORE_BOOT_PC`/`CORE_RELEASE`）；`head.S` 的 `smpboot_entry` 使用 32 位 `LONG_L` 读取；`tlbex.S` 在 `CONFIG_SMP` 下用 `PTR_LI` 构造 32 位 PTE 位。所有修改维护在 `linux/patches/`，由 `build_kernel.sh` 自动应用。 |
 | initramfs uses lazybox `PROFILE=full STATIC=1` (**must** include full applets; the `basic` build lacks `init`/`mount`, causing PID 1 exit code 127 panic). | initramfs 使用 lazybox `PROFILE=full STATIC=1`（**必须**包含 full applet，`basic` 版缺少 `init`/`mount` 会导致 PID 1 退出码 127 panic）。 |
 | `/etc/inittab`: `::respawn:-/bin/sh`; `/etc/profile` mounts `proc/sys/devtmpfs`. | `/etc/inittab`：`::respawn:-/bin/sh`，`/etc/profile` 挂载 `proc/sys/devtmpfs`。 |
+
+## 4-Core Verification / 4 核验证
+
+| English | 中文 |
+|---------|------|
+| Bare-metal test payload `fpga/fw/tests/4core_test.bin` (built with `COHERENCE_TEST`) verifies per-core CPUNUM/boot, per-core and shared DDR3 patterns, bidirectional IPI ping-pong, self IPI, 4-core concurrent DDR stress and 4-core LL/SC atomic counter (`4 * ATOMIC_ITERS`). `4core_test.c` has Core0 program `CORE_BOOT_PC1..3=0x00200000` and set `CORE_RELEASE=0x0f`, so it works after UART/SD loading regardless of whether the BootROM header has a secondary entry set. Output ends with `[4CORE] ALL TESTS PASSED`. | 裸机测试负载 `fpga/fw/tests/4core_test.bin`（默认启用 `COHERENCE_TEST`）验证每核 CPUNUM/启动、每核与共享 DDR3 数据、双向 IPI 往返、自发 IPI、4 核并发 DDR 压力测试和 4 核 LL/SC 原子计数（`4 * ATOMIC_ITERS`）。`4core_test.c` 中 Core0 会写入 `CORE_BOOT_PC1..3=0x00200000` 并设置 `CORE_RELEASE=0x0f`，因此通过串口/SD 加载后无论 BootROM 头部有无次级入口都能启动 4 核。全部通过输出 `[4CORE] ALL TESTS PASSED`。 |
+| Build and flash the bare-metal test payload with `uart_boot.py` (`4core_test.bin` is the raw payload expected by the BootROM UART flash protocol; `4core_test.img` is the header+payload image for writing SD directly): | 构建裸机测试并用 `uart_boot.py` 烧录负载（`4core_test.bin` 是 BootROM 串口烧录协议直接接收的原始负载；`4core_test.img` 是可直接写入 SD 的头部+负载镜像）： |
+
+```bash
+cd fpga/fw/tests && ./build.sh
+python3 ../../tools/uart_boot.py --dev /dev/ttyUSB1 --image 4core_test.bin --no-attach --capture-seconds 60
+```
+
+| English | 中文 |
+|---------|------|
+| Linux SMP boot verification after `uart_boot.py` boots `kernel.bin`: kernel log should print `Detected 4 available CPU(s)` and `CPU#1..3 finished`; then run at a shell prompt: | 用 `uart_boot.py` 启动 `kernel.bin` 后，内核日志应出现 `Detected 4 available CPU(s)` 与 `CPU#1..3 finished`；随后在 Shell 中执行： |
+
+```bash
+cat /proc/cpuinfo        # 4 processors / 4 个处理器
+nproc                    # 4
+taskset -c 0 cat /proc/cpuinfo   # CPU0 only / 仅 CPU0
+for c in 0 1 2 3; do taskset -c $c sh -c 'while :; do :; done' & done; sleep 5; kill $! 2>/dev/null
+```
 
 ## Troubleshooting / 常见问题
 

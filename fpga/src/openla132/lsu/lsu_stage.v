@@ -47,6 +47,10 @@ module lsu_stage #(
 
     input  wire                                              core_lsu_nmi,
     input  wire [                                     7: 0]  ext_int,
+    input  wire                                              ipi_pending,
+    output wire                                              ipi_clear,
+    input  wire                                              snoop_ll_clr,
+    output wire                                              ll_reserved,
 
     input  wire                                              ex_cancel,
     input  wire [                                    31: 0]  rtu_lsu_cancel_pc,
@@ -199,6 +203,11 @@ reg          storeq_valid;  // store queue is valid
 
 // SC
 reg          llbit;  // see {llbit}segement.
+// Track a snoop that arrives while an LL is in the MEM stage.  A snooped
+// write can invalidate the line after the LL's data read but before the LL
+// retires, so that LL must not establish a new reservation.
+reg          ll_in_mem;
+reg          ll_poison;
 
 reg [ 31: 0] ld_bdata_stldlr;  // load back data , or store, ldl/ldr rt value.
 
@@ -831,6 +840,8 @@ csr_regs #(
     , .cpunum                          (cpunum)
     , .boot_pc                         (boot_pc)
     , .ext_int                         (ext_int)
+    , .ipi_pending                     (ipi_pending)
+    , .ipi_clear                       (ipi_clear)
     , .ex_cancel                       (ex_cancel)
     , .rtu_lsu_commit                  (rtu_lsu_commit)
     , .rtu_lsu_allowin                 (rtu_lsu_allowin)
@@ -1558,12 +1569,37 @@ assign memld_st_dald  =  mem_dald_req;
 //------------------------------------------------------------//
 assign sc_fail  =  ctrl_userdef_supexc && !ifc_last_exok;
 
-assign llbit_clr       =  mem_is_sc_valid & mem_sc_ok & sc_fail;
-assign llbit_wen       =  mem_is_ll_valid & noex_lsok_go;
+// Clear the reservation when an SC retires (both success and failure), or
+// immediately on a userdef super-exception exclusive failure.
+assign llbit_clr       =  mem_is_sc_valid & mem_sc_ok & (sc_fail | valid_go_wb);
+assign llbit_wen       =  mem_is_ll_valid & noex_lsok_go &
+                         !ll_poison & !snoop_ll_clr;
+assign ll_reserved     =  llbit;
 assign ertn_clr_llbit  =  ertn_write&&!ctrl_llbit_keep&&!(debug_mode);
 always @ ( posedge clk_g )
 begin
     if(reset) begin
+        ll_in_mem <= 1'b0;
+        ll_poison <= 1'b0;
+    end
+    else if(!mem_is_ll_valid || noex_lsok_go) begin
+        ll_in_mem <= 1'b0;
+        ll_poison <= 1'b0;
+    end
+    else begin
+        if(!ll_in_mem)
+            ll_poison <= 1'b0;
+        if(snoop_ll_clr)
+            ll_poison <= 1'b1;
+        ll_in_mem <= 1'b1;
+    end
+end
+always @ ( posedge clk_g )
+begin
+    if(reset) begin
+        llbit <= 1'b0;
+    end
+    else if(snoop_ll_clr) begin
         llbit <= 1'b0;
     end
     else if(llbit_wen) begin

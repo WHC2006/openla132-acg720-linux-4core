@@ -76,6 +76,14 @@ module lsu_tagcmp #(
 
     input  wire                     axi_ar_ok,
 
+    // L1 line-valid shadow maintained by the shared-L2 coherence snoop
+    input  wire                     shadow_clr,       // one-cycle snoop invalidate
+    input  wire [        INDEX_BITS-1: 0]  shadow_clr_indx,
+    input  wire [           TAG_BITS-1: 0]  shadow_clr_tag,
+    input  wire                     shadow_set,
+    input  wire [        INDEX_BITS-1: 0]  shadow_set_indx,
+    input  wire [           TAG_BITS-1: 0]  shadow_set_tag,
+
     // to mmu
     output wire [           31: 0]  go_mmu_vaddr,
     output wire                     go_mmu_read,
@@ -181,6 +189,8 @@ module lsu_tagcmp #(
     output wire                     tc_allow_refill,
     output wire                     tc_idle,
     output wire                     tc_stall_ram_en,  // for low power
+    output wire                     tc_store_rd_go,
+    output wire [        INDEX_BITS-1: 0]  tc_store_rd_indx,
     output wire                     tc_allowin,
     output wire                     rd_in_tc,
     output wire                     wr_in_tc
@@ -188,16 +198,62 @@ module lsu_tagcmp #(
 
 localparam M_DEC0 = 8;
 
-localparam TC_IDLE       = 2'b00;
-localparam TC_CMP        = 2'b01;
-localparam TC_WAIT_MQ_AR = 2'b11;  // wait for ar_ok or missq_tagcmp_allowin
-localparam TC_MQ_INV     = 2'b10;  // hit mq but mq data is invalid
+localparam TC_IDLE       = 3'b000;
+localparam TC_CMP        = 3'b001;
+localparam TC_WAIT_MQ_AR = 3'b011;  // wait for ar_ok or missq_tagcmp_allowin
+localparam TC_MQ_INV     = 3'b010;  // hit mq but mq data is invalid
+localparam TC_STORE_RD   = 3'b100;  // wait for mq refill, then re-read L1 tags
 
 genvar i, j;
 
 //============================================================//
 //                     Regs Declarations
 //============================================================//
+
+// Per-line shadow valid bits for the 1-way direct-mapped L1.  Each bit has
+// the matching line tag stored beside it so a snoop only invalidates the
+// exact cache line written by another core instead of flushing the whole
+// L1.  This keeps the small 1KB L1s effective while still guaranteeing that
+// no stale line can remain visible if the tag RAM still holds an old entry.
+localparam SHADOW_SETS = (1 << INDEX_BITS);
+reg [SHADOW_SETS-1:0] shadow_valid;
+reg [TAG_BITS-1:0]    shadow_tag [0:SHADOW_SETS-1];
+// Set when a snoop occurs while a read miss is in flight.  The L1 may still
+// be refilling a cache line whose L2 read was served before the snooped
+// write committed; suppress the shadow valid bit for that stale fill.
+reg fill_snooped;
+wire shadow_clr_hit = shadow_clr && shadow_valid[shadow_clr_indx] &&
+                      (shadow_tag[shadow_clr_indx] == shadow_clr_tag);
+
+integer shadow_i;
+always @(posedge clk) begin
+    if (reset || data_reset) begin
+        shadow_valid <= {SHADOW_SETS{1'b0}};
+        fill_snooped <= 1'b0;
+        for (shadow_i = 0; shadow_i < SHADOW_SETS; shadow_i = shadow_i + 1)
+            shadow_tag[shadow_i] <= {TAG_BITS{1'b0}};
+    end else begin
+        // A shadow valid bit must always describe the line currently being
+        // installed at this set.  If a snoop raced with this refill, clear
+        // the set's valid bit instead of leaving a stale valid bit that could
+        // validate the just-filled (stale) line on a later lookup.
+        if (shadow_set) begin
+            if (!fill_snooped && !shadow_clr) begin
+                shadow_valid[shadow_set_indx] <= 1'b1;
+                shadow_tag[shadow_set_indx]   <= shadow_set_tag;
+            end else begin
+                shadow_valid[shadow_set_indx] <= 1'b0;
+            end
+        end
+        if (shadow_clr_hit)
+            shadow_valid[shadow_clr_indx] <= 1'b0;
+
+        if (shadow_clr)
+            fill_snooped <= 1'b1;
+        else if (axi_ar_ok)
+            fill_snooped <= 1'b0;
+    end
+end
 
 // register cc_req
 `ifdef CONFIG_MMU
@@ -225,8 +281,8 @@ reg          tc_isync;  // isync, only valid if cc_op is hit_wb_inv
 reg          tc_pref;   // pref instruction or ex_cancel will set it
 reg          tc_lock;   // if locked way is in cache, tc_lock like ccop to write lock bit
 
-reg [  1: 0] tc_next_state;
-reg [  1: 0] tc_state;
+reg [  2: 0] tc_next_state;
+reg [  2: 0] tc_state;
 
 //============================================================//
 //                     Wire Declarations
@@ -248,7 +304,6 @@ wire          tc_ccop_ldtag;
 wire          tc_ccop_valid;
 
 wire          tc_sob;
-wire          tc_cached;
 
 // for fetch-lock/pref, need be alloc
 wire          tc_alloc;
@@ -260,6 +315,7 @@ wire          see_mq;     // see_cache |-> see_mq
 wire          see_axi;
 
 wire          tc_wr;
+wire          tc_store;
 wire [  3: 0] tc_strb;
 
 // tc_aw need go to missq to send aw/w
@@ -452,16 +508,33 @@ assign tc_sob_base     =  tc_attr_vld ? tc_sob_r : mmu_sob;
 assign tc_cached_base  =  tc_attr_vld ? tc_cached_r : mmu_cached;
 assign tc_alloc_base   =  tc_attr_vld ? tc_alloc_r : mmu_alloc;
 assign tc_sob          =  xlat_vld ? xlat_sob : tc_sob_base;
-assign tc_cached       =  (xlat_vld ? xlat_cached : tc_cached_base)
+assign tc_cached_mmu   =  (xlat_vld ? xlat_cached : tc_cached_base)
                           || tc_ccop_indx;
 assign tc_alloc        =  (xlat_vld ? xlat_alloc : tc_alloc_base)
                           || tc_lock || tc_pref || tc_ccop_valid;
 `else
 assign tc_sob        =  mmu_sob;
-assign tc_cached     =  mmu_cached || tc_ccop_indx;
+assign tc_cached_mmu =  mmu_cached || tc_ccop_indx;
 assign tc_alloc      =  mmu_alloc || tc_lock || tc_pref || tc_ccop_valid;
 `endif
-assign tc_bacs       =  tc_cached&&!bypass&&tc_alloc;
+// ACG720 physical address map: only the DDR3 window (0x0000_0000-
+// 0x0FFF_FFFF) is cacheable in L1/L2.  BootROM/UART/SD/SOC_CTRL live in
+// the 0x1xxx_xxxx region and must never be cached even when DA-mode
+// DATM/DATF is set to the cached MAT or a TLB entry is misconfigured.
+// Cache maintenance / snoop operations always look up the cache arrays.
+wire tc_ram_addr = (tc_access_addr[31:28] == 4'h0);
+wire tc_cached;
+assign tc_cached = tc_cached_mmu &&
+                   (tc_ram_addr || tc_ccop_indx || tc_ccop_valid);
+// Write-through / no-write-allocate L1 policy: stores still look up the
+// L1 tags so a hit can update the clean cached copy in place, but stores
+// never allocate a line or trigger a burst refill.  Every store is also
+// issued as a non-burst write-through to the shared L2/DDR path.  Dirty
+// bits are never set in L1 (see lsu_wrbuf), so snoop invalidations never
+// need a write-back.  Coherence is maintained by the shared L2 controller
+// broadcasting snoop invalidations for every RAM write.
+assign tc_store      =  !tc_rd && !tc_ccop_valid && !tc_pref && !tc_lock && !tc_dbgm;
+assign tc_bacs       =  tc_cached&&!bypass&&tc_alloc&&!tc_store;
 
 // some signals:
 // (1) cached   : cacheable or noncacheable, used in ar/awcache
@@ -546,7 +619,18 @@ assign tc_sob_stall  =  tc_sob && !missq_tagcmp_bq_null;
 assign tc_aw_stall   =  tc_sob_stall || missq_tagcmp_bq_full;
 assign tc_ar_stall   =  tc_sob_stall || missq_tagcmp_ar_stall;
 
-assign tagcmp_missq_ar_wait  =  (tc_aw&&tc_miss&&(!missq_tagcmp_allowin||tc_aw_stall))||tc_ccop_or_lock||tc_dbgm;
+// A write-through store hit also needs the miss queue to accept its
+// single-beat AW/W, so stall in TC_WAIT_MQ_AR until mq is idle and the
+// write buffer has room (otherwise the write-through store would be lost).
+wire store_hit_wt = tc_store && ls_hit_tag;
+// A store that hits a line currently being refilled in the miss queue must
+// not be absorbed into the miss queue buffer (that would leave the line
+// dirty without any write-through to L2/DDR).  Wait in TC_STORE_RD until
+// the refill has installed the clean line in L1, re-read the tag/data arrays
+// for this request, then execute it as a normal write-through store hit.
+wire store_hit_mq = tc_store && ls_hit_mq;
+assign tagcmp_missq_ar_wait  =  (tc_aw&&(tc_miss||store_hit_wt)&&(!missq_tagcmp_allowin||tc_aw_stall))
+                                ||tc_ccop_or_lock||tc_dbgm;
 
 assign tc_aw_ccop_dbgm_ok  =  missq_tagcmp_allowin&&(tc_aw_do||tc_ccop_valid||tagcmp_missq_lock_exist)
                               ||tc_dbgm_ok;
@@ -556,6 +640,8 @@ always @ ( tc_state
            or wrbuf_tagcmp_ecc_fatal
            or true_ecc_err_stall
            or ls_hit_mq
+           or store_hit_mq
+           or tc_store_rd_go
            or bank_hit_mq_valid
            or tagcmp_missq_ar_wait
            or tc_ar
@@ -582,6 +668,7 @@ begin
             tc_next_state = wrbuf_tagcmp_ecc_fatal              ? TC_IDLE        :
 `endif
             true_ecc_err_stall              ? TC_CMP         :
+            store_hit_mq                    ? TC_STORE_RD    :
             ls_hit_mq&&!bank_hit_mq_valid   ? TC_MQ_INV      :
             tagcmp_missq_ar_wait               ? TC_WAIT_MQ_AR  :
             tc_ar    &&tc_miss              ? ar_next_state  :  // ucld(not ucacc) must be tc_miss
@@ -593,6 +680,12 @@ begin
         TC_MQ_INV: begin
             tc_next_state = wait_mq_inv_ok ? req_next_state : TC_MQ_INV ;
         end
+        TC_STORE_RD: begin
+            tc_next_state = ls_hit_mq ? TC_STORE_RD : TC_CMP;
+        end
+        default: begin
+            tc_next_state = TC_IDLE;
+        end
     endcase
 end
 
@@ -600,23 +693,34 @@ assign tc_idle       =  tc_state==TC_IDLE;
 assign tc_valid      =  !tc_idle;
 `ifdef CONFIG_MMU
 assign tc_next_in    =  tc_next_state==TC_CMP && !true_ecc_err_stall
-                        && !tc_wait_xlat;
+                        && !tc_wait_xlat
+                        && (tc_state != TC_STORE_RD);
 assign tc_xlat_ready =  !tc_xlat_wait || xlat_vld;
 assign tc_wait_xlat  =  tc_state==TC_CMP && !tc_xlat_ready && !xlat_cancel;
 assign tc_cmp_valid  =  tc_state==TC_CMP && tc_xlat_ready && !xlat_cancel;
 `else
-assign tc_next_in    =  tc_next_state==TC_CMP&&!true_ecc_err_stall;
+assign tc_next_in    =  tc_next_state==TC_CMP&&!true_ecc_err_stall
+                        && (tc_state != TC_STORE_RD);
 assign tc_cmp_valid  =  tc_state==TC_CMP;
 `endif
 // load/store request is prior to mq_refill
 assign tc_allow_refill  =  (tc_state==TC_WAIT_MQ_AR)
+                           ||(tc_state==TC_STORE_RD)
                            ||(tc_state==TC_IDLE)&&!ls_req_nocps;  // cps req must allow refill
 assign wait_mq_inv      =  tc_state==TC_MQ_INV;
 assign tc_stall_ram_en  =  (tc_state==TC_WAIT_MQ_AR)
                            ||(tc_state==TC_MQ_INV    )&&!wait_mq_inv_ok_nc_hit;
+// Once the miss-queue refill has finished (mq no longer valid), issue one
+// L1 tag/data RAM read for the captured store request before returning to
+// TC_CMP to re-evaluate the tag hit.
+assign tc_store_rd_go   =  (tc_state==TC_STORE_RD) && !ls_hit_mq;
+assign tc_store_rd_indx =  tc_indx;
+// Write-through store hits must not accept a back-to-back request in the
+// same cycle: the store needs one dedicated TC_CMP cycle to both update the
+// L1 line and launch its single-beat write-through AW to the miss queue.
 assign tc_allowin       =  (tc_state==TC_IDLE  )
-                           ||(tc_state==TC_CMP   )&&ls_hit_ok&&!tc_ccop_or_lock
-                           ||(tc_state==TC_MQ_INV)&& wait_mq_inv_ok;
+                           ||(tc_state==TC_CMP   )&&ls_hit_ok&&!tc_ccop_or_lock&&!tc_wr
+                           ||(tc_state==TC_MQ_INV)&& wait_mq_inv_ok&&!tc_wr;
 // End Tc State Machine
 
 //------------------------------------------------------------//
@@ -771,8 +875,11 @@ assign tc_aw  =  tc_wr && !tc_dbgm && (!see_cache || !tc_bacs);
 assign tc_ar  =  (tc_rd || see_cache&&tc_bacs)&& !tc_dbgm &&
                    !tc_ccop_valid && !tagcmp_missq_lock_exist;
 
+// A write-through store hit is not a miss, so explicitly launch its
+// non-burst AW/W in the TC_CMP cycle as well.
 assign tc_aw_do  =  tc_aw && !tc_aw_stall
-                    &&(tc_miss || tc_state==TC_WAIT_MQ_AR);
+                    &&(tc_miss || tc_state==TC_WAIT_MQ_AR
+                       || (store_hit_wt && tc_cmp_valid && !tc_bacs));
 assign tc_ar_do  =  tc_ar && missq_tagcmp_allowin && !tc_ar_stall
                     &&(tc_miss || tc_state==TC_WAIT_MQ_AR);
 // to axi
@@ -856,7 +963,9 @@ endgenerate
 generate
     for(i = 0; i < SET_ASSOC; i = i + 1)
     begin: gen_tag_cmp
-        assign hit_tag_way[i]       =  (way_rd_tag[i] == tc_tag) && way_rd_v[i];
+        assign hit_tag_way[i]       =  (way_rd_tag[i] == tc_tag) && way_rd_v[i] &&
+                                        shadow_valid[tc_indx] &&
+                                        (shadow_tag[tc_indx] == tc_tag);
         assign hit_tag_way_lock[i]  =  hit_tag_way[i] && way_rd_l[i];
     end
 endgenerate
@@ -944,7 +1053,9 @@ assign tc_hit_mq_rdata  =  (missq_tagcmp_buf_data[32*0+31:32*0] & {32{tc_mq_bank
 
 `GEN_COMPRESS_OR(CC_LINE_AXI, AXI_DIV_32, tc_mq_bank_sel, tc_st_hit_mq_sel)
 assign tc_hit_mq             =  ls_hit_mq && !tc_ccop_valid;
-assign tc_st_hit_mq_ok       =  tc_wr&&ls_hit_mq_ok;
+// No write-through store may be absorbed into the in-flight miss queue
+// line buffer; such stores are stalled and replayed after the refill.
+assign tc_st_hit_mq_ok       =  tc_wr && !tc_store && ls_hit_mq_ok;
 assign tc_st_hit_mq_wstrb    =  tc_strb_axi;
 assign tc_st_hit_mq_wdata    =  {AXI_DIV_32{tc_wdata}};
 // End Hit Missq

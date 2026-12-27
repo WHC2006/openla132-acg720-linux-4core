@@ -1057,7 +1057,8 @@ assign missq_wrbuf_way_lock     =  repl_ways_lock;
 assign missq_wrbuf_lru_clr      =  (tagcmp_missq_ccop_inv || mq_w_sttag_l_0);  // ccop invalid or sttag lock 0
 assign missq_wrbuf_dirty_wdata  =  mq_dirty;
 // tagcmp_missq_lock_exist means lock_hit, lock_hit can't write dirty
-assign missq_wrbuf_dirty_wen  =  !tagcmp_missq_lock_exist;
+// Write-through/no-allocate L1: refills always install clean lines.
+assign missq_wrbuf_dirty_wen  =  1'b0;
 // End Refill
 // End Mq To Cache Ram
 
