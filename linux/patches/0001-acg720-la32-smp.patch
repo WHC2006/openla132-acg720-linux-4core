@@ -96,25 +96,7 @@
  	__REF
  
  	.align 12
-@@ -48,6 +60,8 @@
- 	SETUP_MODES	t0
- 	JUMP_VIRT_ADDR	t0, t1
- 	SETUP_DMWINS	t0
-+	li.w		t0, 0xa0000001
-+	csrwr		t0, LOONGARCH_CSR_DMWIN1
- 
- 	la.pcrel	t0, __bss_start		# clear .bss
- 	LONG_S		zero, t0, 0
-@@ -123,6 +137,8 @@
- 	SETUP_MODES	t0
- 	JUMP_VIRT_ADDR	t0, t1
- 	SETUP_DMWINS	t0
-+	li.w		t0, 0xa0000001
-+	csrwr		t0, LOONGARCH_CSR_DMWIN1
- 
- #ifdef CONFIG_PAGE_SIZE_4KB
- 	LONG_LI		t0, 0
-@@ -130,9 +146,9 @@
+@@ -130,9 +142,9 @@
  	csrxchg		t0, t1, LOONGARCH_CSR_IMPCTL1
  #endif
  	la.pcrel	t0, cpuboot_data
@@ -271,16 +253,7 @@
  
 --- a/arch/loongarch/kernel/time.c
 +++ b/arch/loongarch/kernel/time.c
-@@ -12,6 +12,8 @@
- #include <linux/interrupt.h>
- #include <linux/kernel.h>
- #include <linux/sched_clock.h>
-+#include <linux/sched.h>
-+#include <linux/smp.h>
- #include <linux/spinlock.h>
- 
- #include <asm/cpu-features.h>
-@@ -129,6 +131,36 @@
+@@ -129,6 +129,36 @@
  }
  
  static long init_offset;
@@ -317,7 +290,7 @@
  
  void save_counter(void)
  {
-@@ -137,6 +169,23 @@
+@@ -137,6 +167,23 @@
  
  void sync_counter(void)
  {
@@ -341,7 +314,7 @@
  	/* Ensure counter begin at 0 */
  	csr_write(init_offset, LOONGARCH_CSR_CNTC);
  }
-@@ -198,12 +247,20 @@
+@@ -198,12 +245,20 @@
  
  static u64 read_const_counter(struct clocksource *clk)
  {
@@ -410,7 +383,7 @@
  	csrrd		ra, LOONGARCH_CSR_ASID
 --- /dev/null
 +++ b/arch/loongarch/kernel/smp-acg720.c
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,164 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * SMP backend for the 4-core OpenLA132 ACG720 FPGA SoC.
@@ -452,12 +425,13 @@
 +static void __iomem * const acg720_ctrl =
 +	(void __iomem *)TO_UNCACHE(ACG720_SOC_CTRL_BASE);
 +static atomic_t acg720_ipi_action[NR_CPUS];
++
 +void acg720_send_ipi_single(int cpu, unsigned int action)
 +{
 +	unsigned int hw_cpu = cpu_logical_map(cpu);
 +
 +	atomic_fetch_or(BIT(action), &acg720_ipi_action[cpu]);
-+	smp_mb();
++	mb();
 +	writel(1, acg720_ctrl + ACG720_IPI_SEND(hw_cpu));
 +}
 +
@@ -476,8 +450,6 @@
 +
 +	for (;;) {
 +		action = atomic_xchg(&acg720_ipi_action[cpu], 0);
-+
-+
 +		if (action & SMP_RESCHEDULE) {
 +			scheduler_ipi();
 +			per_cpu(irq_stat, cpu).ipi_irqs[IPI_RESCHEDULE]++;

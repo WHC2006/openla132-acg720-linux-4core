@@ -160,7 +160,7 @@ LAZYBOX=/path/to/lazybox/lazybox KERNEL_DIR=../../linux-7.2.3 ./build_rootfs.sh
 
 | Address / 地址 | Purpose / 用途 |
 |------|------|
-| `0x00100000` | bootargs string (written by BootROM, read by kernel) / bootargs 字符串（BootROM 写入，内核读取） |
+| `0x00100000` | firmware bootargs buffer (written by BootROM; current BootROM passes an empty string so the built-in DTB `chosen/bootargs` is used verbatim) / 固件 bootargs 缓冲区（BootROM 写入；当前 BootROM 传入空字符串，内核直接使用内置 DTB 的 `chosen/bootargs`，避免命令行重复） |
 | `0x00200000` | `kernel.bin` load address / 内核加载地址 |
 | `0x00200000` | Kernel/Test entry (`.head.text` stub at raw offset 0 branches to `kernel_entry`) / 内核与测试入口 |
 | `0x1c000000` | BootROM (8KB, `bootrom.v` initializes 2048 words from `fw/bootrom.hex`) / BootROM |
@@ -241,7 +241,7 @@ python3 ../../tools/uart_boot.py --dev /dev/ttyUSB1 --image 4core_test.bin --no-
 
 | English | 中文 |
 |---------|------|
-| Linux SMP boot verification after `uart_boot.py` boots `kernel.bin`: kernel log should print `Detected 4 available CPU(s)` and `CPU#1..3 finished`; then run at a shell prompt: | 用 `uart_boot.py` 启动 `kernel.bin` 后，内核日志应出现 `Detected 4 available CPU(s)` 与 `CPU#1..3 finished`；随后在 Shell 中执行： |
+| Linux SMP boot verification after `uart_boot.py` boots `kernel.bin`: kernel log should print `Detected 4 available CPU(s)`, `Booting CPU#1..3` / `CPU#1..3 finished`, and `smp: Brought up 1 node, 4 CPUs`; the command line comes once from `labcore.dts` (`console=ttyS0,115200 init=/init loglevel=7 earlycon isolcpus=1,2,3`). At the 24 MHz CPU clock the full boot to the `$` prompt takes about 3–4 minutes (`--capture-seconds 260` recommended). The default `isolcpus=1,2,3` keeps boot work on CPU0 to avoid shared-DDR/AXI contention while all four cores stay online (IPIs, `stop_machine`, `/proc/cpuinfo`); remove `isolcpus=1,2,3` from `labcore.dts` if you want the scheduler to place unpinned tasks on CPUs 1–3 (at the cost of a much slower boot). Then run at a shell prompt: | 用 `uart_boot.py` 启动 `kernel.bin` 后，内核日志应出现 `Detected 4 available CPU(s)`、`Booting CPU#1..3` / `CPU#1..3 finished` 和 `smp: Brought up 1 node, 4 CPUs`；命令行仅来自 `labcore.dts`（`console=ttyS0,115200 init=/init loglevel=7 earlycon isolcpus=1,2,3`），不会重复。在 24 MHz 主频下完整启动到 `$` 提示符约需 3–4 分钟（建议 `--capture-seconds 260`）。默认的 `isolcpus=1,2,3` 让启动阶段的调度工作集中在 CPU0，避免 24 MHz 下共享 DDR/AXI 争用拖慢启动；四个核仍然在线并参与 IPI、`stop_machine` 与 `/proc/cpuinfo`。如需让调度器自动把未绑定的任务放到 CPU1–3，可去掉 `labcore.dts` 中的 `isolcpus=1,2,3`（代价是启动会明显变慢）。随后在 Shell 中执行： |
 
 ```bash
 cat /proc/cpuinfo        # 4 processors / 4 个处理器

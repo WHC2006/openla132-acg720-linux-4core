@@ -423,9 +423,12 @@ static void jump_kernel(void)
 
 /* ---------------- main ---------------- */
 
-static const char bootargs[] =
-    "console=ttyS0,115200 init=/init loglevel=8 earlycon swiotlb=64 "
-    "dhash_entries=16384 ihash_entries=16384 norandmaps";
+/*
+ * The kernel command line is supplied by the built-in device tree
+ * (linux/labcore.dts chosen/bootargs).  Hand the kernel an empty firmware
+ * command line so the DT bootargs are used verbatim without duplicates.
+ */
+static const char bootargs[] = "";
 
 void main(void)
 {
@@ -520,16 +523,22 @@ flash:
     }
 
     if (sd_ok != 0) {
-        uart_puts("SDERR\r\n");
-        for (;;)
+        uart_puts("SDERR\r\nDIRECT BOOT\r\n");
+        uart_puts("OK\r\n");
+        while (!(UART_REG(5) & 0x40u))
             ;
+        uart_set_div(13);
+        jump_kernel();
     }
 
     uart_puts("WRITING SD\r\n");
     if (sd_write_image(nbytes, sum) != 0) {
-        uart_puts("SDERR\r\n");
-        for (;;)
+        uart_puts("SDERR\r\nDIRECT BOOT\r\n");
+        uart_puts("OK\r\n");
+        while (!(UART_REG(5) & 0x40u))
             ;
+        uart_set_div(13);
+        jump_kernel();
     }
     uart_puts("OK\r\n");
     while (!(UART_REG(5) & 0x40u))
